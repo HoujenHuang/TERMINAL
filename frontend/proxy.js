@@ -235,8 +235,93 @@ function hookLibcurlFetch() {
   if (typeof libcurl === "undefined" || typeof libcurl.fetch !== "function" || libcurl.__proxySourceHooked) return;
   const origFetch = libcurl.fetch.bind(libcurl);
   libcurl.fetch = async function(url, options) {
+    window.__proxyCookies = window.__proxyCookies || new Map();
+    let host = "";
+    try { host = new URL(url).hostname.toLowerCase(); } catch (_) {}
+
+    const nextOptions = options && typeof options === "object" ? Object.assign({}, options) : {};
+    const hdrs = {};
+    if (nextOptions.headers) {
+      try {
+        if (typeof nextOptions.headers.forEach === "function") {
+          nextOptions.headers.forEach((v, k) => { hdrs[k] = v; });
+        } else if (Array.isArray(nextOptions.headers)) {
+          nextOptions.headers.forEach(([k, v]) => { hdrs[k] = v; });
+        } else if (typeof nextOptions.headers === "object") {
+          Object.assign(hdrs, nextOptions.headers);
+        }
+      } catch (_) {}
+    }
+
+    const cookiePairs = new Map();
+    if (host) {
+      window.__proxyCookies.forEach((cookies, domain) => {
+        const cleanDomain = String(domain || "").toLowerCase().replace(/^\./, "");
+        if (!cleanDomain || host === cleanDomain || host.endsWith("." + cleanDomain)) {
+          cookies.forEach((v, k) => cookiePairs.set(k, v));
+        }
+      });
+    }
+    const existingCookieKey = Object.keys(hdrs).find(k => k.toLowerCase() === "cookie");
+    if (existingCookieKey && hdrs[existingCookieKey]) {
+      String(hdrs[existingCookieKey]).split(";").forEach(pair => {
+        const eq = pair.indexOf("=");
+        if (eq > 0) cookiePairs.set(pair.slice(0, eq).trim(), pair.slice(eq + 1).trim());
+      });
+    }
+    if (cookiePairs.size > 0) {
+      if (existingCookieKey && existingCookieKey !== "Cookie") delete hdrs[existingCookieKey];
+      hdrs["Cookie"] = Array.from(cookiePairs.entries()).map(([k, v]) => `${k}=${v}`).join("; ");
+    }
+    nextOptions.headers = hdrs;
+
     try {
-      const res = await origFetch(url, options);
+      const res = await origFetch(url, nextOptions);
+      let finalHost = host;
+      try { if (res && res.url) finalHost = new URL(res.url).hostname.toLowerCase() || host; } catch (_) {}
+      const setCookies = [];
+      if (res && Array.isArray(res.raw_headers)) {
+        res.raw_headers.forEach(([k, v]) => {
+          if (String(k).toLowerCase() === "set-cookie" && v) setCookies.push(String(v));
+        });
+      } else if (res && res.headers && typeof res.headers.get === "function") {
+        const raw = res.headers.get("set-cookie");
+        if (raw) {
+          raw.split(/,(?=\s*[^;=,\s]+=[^;]+)/).forEach(s => setCookies.push(s));
+        }
+      }
+      if (setCookies.length > 0 && finalHost) {
+        setCookies.forEach(cookieStr => {
+          const segments = cookieStr.split(";");
+          const eq = segments[0].indexOf("=");
+          if (eq <= 0) return;
+          const cName = segments[0].slice(0, eq).trim();
+          const cVal = segments[0].slice(eq + 1).trim();
+          let cDomain = finalHost;
+          let expired = false;
+          for (let idx = 1; idx < segments.length; idx++) {
+            const attr = segments[idx].trim();
+            const attrEq = attr.indexOf("=");
+            const attrName = (attrEq === -1 ? attr : attr.slice(0, attrEq)).trim().toLowerCase();
+            const attrVal = attrEq === -1 ? "" : attr.slice(attrEq + 1).trim();
+            if (attrName === "domain" && attrVal) {
+              cDomain = attrVal.replace(/^\./, "").toLowerCase();
+            } else if (attrName === "max-age" && Number(attrVal) <= 0) {
+              expired = true;
+            } else if (attrName === "expires" && attrVal) {
+              const ts = Date.parse(attrVal);
+              if (!Number.isNaN(ts) && ts <= Date.now()) expired = true;
+            }
+          }
+          if (expired) {
+            if (window.__proxyCookies.has(cDomain)) window.__proxyCookies.get(cDomain).delete(cName);
+            if (window.__proxyCookies.has(finalHost)) window.__proxyCookies.get(finalHost).delete(cName);
+          } else {
+            if (!window.__proxyCookies.has(cDomain)) window.__proxyCookies.set(cDomain, new Map());
+            window.__proxyCookies.get(cDomain).set(cName, cVal);
+          }
+        });
+      }
       if (typeof recordProxySource === "function") {
         recordProxySource(url, res && typeof res.status === "number" ? res.status : "ERR");
       }
@@ -378,6 +463,13 @@ function scanProxyScript(code, scriptUrl, resolveStatic = false) {
     "in", "instanceof", "new", "await", "yield", "else", "do", "of"
   ]);
   const CONTROL_PAREN_WORDS = new Set(["if", "while", "for", "with"]);
+  const LOC_SKIP_WORDS = new Set([
+    "if", "else", "return", "throw", "case", "delete", "void", "typeof",
+    "in", "instanceof", "new", "await", "yield", "do", "of", "while",
+    "for", "with", "function", "class", "const", "let", "var", "import",
+    "export", "default", "try", "catch", "finally", "switch", "break",
+    "continue", "debugger", "true", "false", "null", "super", "top", "parent"
+  ]);
 
   const isIdentStart = (c) => (c >= "a" && c <= "z") || (c >= "A" && c <= "Z") || c === "_" || c === "$";
   const isIdentPart = (c) => isIdentStart(c) || (c >= "0" && c <= "9");
@@ -639,6 +731,55 @@ function scanProxyScript(code, scriptUrl, resolveStatic = false) {
         }
       }
 
+      if (!afterDot) {
+        const dot1 = skipWsAndComments(i);
+        if (code[dot1] === "[" && (word === "window" || word === "self" || word === "globalThis" || word === "document" || word === "top" || word === "parent" || word === "location")) {
+          const repl = '(typeof __proxyObj==="function"?__proxyObj(' + word + '):' + word + ')';
+          chunks.push(code.slice(lastCopy, startPos), repl);
+          i = dot1;
+          lastCopy = i;
+          canStartRegex = false;
+          prevWord = word;
+          continue;
+        }
+      }
+
+      if (!afterDot && !LOC_SKIP_WORDS.has(word)) {
+        const dot1 = skipWsAndComments(i);
+        if (code[dot1] === "." && code[dot1 - 1] !== "?" && code[dot1 + 1] !== ".") {
+          const pLoc = skipWsAndComments(dot1 + 1);
+          if (code.slice(pLoc, pLoc + 8) === "location" && !isIdentPart(code[pLoc + 8] || "")) {
+            const dot2 = skipWsAndComments(pLoc + 8);
+            const isAssign = code[dot2] === "=" && code[dot2 + 1] !== "=";
+            if (!isAssign) {
+              const repl = (word === "window" || word === "document" || word === "self" || word === "globalThis")
+                ? '(typeof __proxyLocation!=="undefined"?__proxyLocation:' + word + '.location)'
+                : '((function(o){try{var l=o&&o.location;return typeof __proxyLocation!=="undefined"&&((typeof window!=="undefined"&&(o===window||l===window["location"]))||(typeof document!=="undefined"&&(o===document||l===document["location"]))||(typeof self!=="undefined"&&o===self)||(typeof globalThis!=="undefined"&&o===globalThis))?__proxyLocation:l}catch(_){return typeof __proxyLocation!=="undefined"?__proxyLocation:o.location}})(' + word + '))';
+              chunks.push(code.slice(lastCopy, startPos), repl);
+              i = pLoc + 8;
+              lastCopy = i;
+              canStartRegex = false;
+              prevWord = "location";
+              continue;
+            }
+          } else if (word === "window" || word === "self" || word === "globalThis" || word === "document") {
+            let pSubEnd = pLoc;
+            while (pSubEnd < n && isIdentPart(code[pSubEnd])) pSubEnd++;
+            const subWord = code.slice(pLoc, pSubEnd);
+            if ((subWord === "top" || subWord === "parent" || subWord === "self" || subWord === "window" || subWord === "defaultView") && code[skipWsAndComments(pSubEnd)] === "[") {
+              const expr = word + "." + subWord;
+              const repl = '(typeof __proxyObj==="function"?__proxyObj(' + expr + '):' + expr + ')';
+              chunks.push(code.slice(lastCopy, startPos), repl);
+              i = skipWsAndComments(pSubEnd);
+              lastCopy = i;
+              canStartRegex = false;
+              prevWord = subWord;
+              continue;
+            }
+          }
+        }
+      }
+
       canStartRegex = !afterDot && REGEX_PRE_WORDS.has(word);
       prevWord = word;
       continue;
@@ -713,21 +854,21 @@ function rewriteScriptCode(code, scriptUrl) {
 function sanitizeCode(code) {
   if (!code || typeof code !== 'string') return code;
   return code
-    .replace(/(top\.location|window\.top\.location|parent\.location)\s*=/gi, "window.__dummyLocation =")
-    .replace(/\bwindow\.top\b/g, "window.self")
-    .replace(/\bwindow\.location\b/g, "window.__proxyLocation")
-    .replace(/\bdocument\.location\b/g, "window.__proxyLocation")
-    .replace(/(?<![\w$.])location\.(href|protocol|host|hostname|port|pathname|search|hash|origin|assign|replace|reload)\b/g, "__proxyLocation.$1");
+    .replace(/(?<![\w$.])(top\.location|window\.top\.location|parent\.location|window\.parent\.location)\s*=/gi, "window.__dummyLocation =")
+    .replace(/(?<![\w$.])(window|self|globalThis)\.(top|parent)\b/g, "$1.self")
+    .replace(/(?<![\w$.])(window|document|self|globalThis)\.self\.location\b/g, "__proxyLocation")
+    .replace(/(?<![\w$.])(window|document|self|globalThis|top|parent)\.location\b/g, "__proxyLocation")
+    .replace(/(?<![\w$.])location\.(href|protocol|host|hostname|port|pathname|search|hash|origin|assign|replace|reload|toString|ancestorOrigins)\b/g, "__proxyLocation.$1");
 }
 
 function bufferToDataUri(buffer, mimeType) {
-  let binary = "";
   const bytes = new Uint8Array(buffer);
-  const len = bytes.byteLength;
-  for (let i = 0; i < len; i++) {
-    binary += String.fromCharCode(bytes[i]);
+  const chunks = [];
+  const CHUNK = 0x4000;
+  for (let i = 0; i < bytes.byteLength; i += CHUNK) {
+    chunks.push(String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK)));
   }
-  return `data:${mimeType};base64,${btoa(binary)}`;
+  return `data:${mimeType};base64,${btoa(chunks.join(""))}`;
 }
 
 function resetProxyConsoleWidth() {
@@ -1034,71 +1175,107 @@ async function fetchAssetTunnel(url, asBinary = false) {
     return assetCache.get(cacheKey);
   }
 
-  try {
-    window.__proxyCookies = window.__proxyCookies || new Map();
-    let host = "";
-    try { host = new URL(url).hostname; } catch(e) {}
-    
-    const cookieHeader = Array.from(window.__proxyCookies.entries())
-      .filter(([domain]) => !domain || host.endsWith(domain))
-      .map(([, cookies]) => Array.from(cookies.entries()).map(([k, v]) => `${k}=${v}`).join("; "))
-      .filter(Boolean)
-      .join("; ");
-
-    const isScript = url.endsWith(".js") || url.includes(".js?");
-    const headers = {
-      "User-Agent": SPOOFED_UA,
-      "Accept": asBinary ? "*/*" : (isScript ? "*/*" : "text/css,*/*;q=0.1"),
-      "Sec-Ch-Ua": '"Chromium";v="128", "Not;A=Brand";v="24", "Google Chrome";v="128"',
-      "Sec-Ch-Ua-Mobile": "?0",
-      "Sec-Ch-Ua-Platform": '"Windows"',
-      "Sec-Fetch-Dest": asBinary ? "image" : (isScript ? "script" : "style"),
-      "Sec-Fetch-Mode": "no-cors",
-      "Sec-Fetch-Site": "cross-site"
-    };
-
-    if (cookieHeader) {
-      headers["Cookie"] = cookieHeader;
-    }
-
-    const res = await libcurl.fetch(url, { headers });
-    if (res && typeof res.status === "number") {
-      assetStatusCache.set(cacheKey, res.status);
-    }
-
-    const rawSetCookie = res.headers.get("set-cookie");
-    if (rawSetCookie && host) {
-      if (!window.__proxyCookies.has(host)) window.__proxyCookies.set(host, new Map());
-      const jar = window.__proxyCookies.get(host);
-      rawSetCookie.split(/,(?=\s*[^;=]+=[^;=]+)/).forEach(cookieStr => {
-        const parts = cookieStr.split(";")[0].split("=");
-        if (parts.length >= 2) {
-          jar.set(parts[0].trim(), parts.slice(1).join("=").trim());
-        }
-      });
-    }
-
-    let assetResult = null;
-    if (asBinary) {
-      const buf = await res.arrayBuffer();
-      const mime = res.headers.get("content-type") || "application/octet-stream";
-      assetResult = bufferToDataUri(buf, mime);
-    } else {
-      assetResult = await res.text();
-    }
-
-    if (assetResult) {
-      if (assetCache.size > 200) {
-        const oldestKey = assetCache.keys().next().value;
-        assetCache.delete(oldestKey);
-      }
-      assetCache.set(cacheKey, assetResult);
-    }
-    return assetResult;
-  } catch (err) {
-    logProxyConsole(`[ FAIL ] ${url} - ${err.message || err}`);
+  const failedAssetCache = window.__proxyFailedAssets || (window.__proxyFailedAssets = new Map());
+  const failedAt = failedAssetCache.get(cacheKey);
+  if (failedAt && (Date.now() - failedAt) < 60000) {
     return null;
   }
+
+  const inFlightAssetTunnel = window.__proxyInFlightAssets || (window.__proxyInFlightAssets = new Map());
+  if (inFlightAssetTunnel.has(cacheKey)) {
+    return await inFlightAssetTunnel.get(cacheKey);
+  }
+
+  const task = (async () => {
+    try {
+      window.__proxyCookies = window.__proxyCookies || new Map();
+      let host = "";
+      try { host = new URL(url).hostname; } catch(e) {}
+
+      const cookieHeader = Array.from(window.__proxyCookies.entries())
+        .filter(([domain]) => !domain || host.endsWith(domain))
+        .map(([, cookies]) => Array.from(cookies.entries()).map(([k, v]) => `${k}=${v}`).join("; "))
+        .filter(Boolean)
+        .join("; ");
+
+      const isScript = url.endsWith(".js") || url.includes(".js?");
+      const headers = {
+        "User-Agent": SPOOFED_UA,
+        "Accept": asBinary ? "*/*" : (isScript ? "*/*" : "text/css,*/*;q=0.1"),
+        "Sec-Ch-Ua": '"Chromium";v="128", "Not;A=Brand";v="24", "Google Chrome";v="128"',
+        "Sec-Ch-Ua-Mobile": "?0",
+        "Sec-Ch-Ua-Platform": '"Windows"',
+        "Sec-Fetch-Dest": asBinary ? "image" : (isScript ? "script" : "style"),
+        "Sec-Fetch-Mode": "no-cors",
+        "Sec-Fetch-Site": "cross-site"
+      };
+
+      if (cookieHeader) {
+        headers["Cookie"] = cookieHeader;
+      }
+
+      const fetchWithTimeout = Promise.race([
+        libcurl.fetch(url, { headers }),
+        new Promise((_, reject) => setTimeout(() => reject(new Error("Asset timeout")), 8000))
+      ]);
+      const res = await fetchWithTimeout;
+      if (res && typeof res.status === "number") {
+        assetStatusCache.set(cacheKey, res.status);
+        if (res.status >= 400) {
+          failedAssetCache.set(cacheKey, Date.now());
+          return null;
+        }
+      }
+
+      const rawSetCookie = res.headers.get("set-cookie");
+      if (rawSetCookie && host) {
+        if (!window.__proxyCookies.has(host)) window.__proxyCookies.set(host, new Map());
+        const jar = window.__proxyCookies.get(host);
+        rawSetCookie.split(/,(?=\s*[^;=]+=[^;=]+)/).forEach(cookieStr => {
+          const parts = cookieStr.split(";")[0].split("=");
+          if (parts.length >= 2) {
+            jar.set(parts[0].trim(), parts.slice(1).join("=").trim());
+          }
+        });
+      }
+
+      let assetResult = null;
+      if (asBinary) {
+        const buf = await Promise.race([
+          res.arrayBuffer(),
+          new Promise((_, reject) => setTimeout(() => reject(new Error("Body timeout")), 8000))
+        ]);
+        if (buf.byteLength > 524288) {
+          return null;
+        }
+        const mime = res.headers.get("content-type") || "application/octet-stream";
+        assetResult = bufferToDataUri(buf, mime);
+      } else {
+        assetResult = await Promise.race([
+          res.text(),
+          new Promise((_, reject) => setTimeout(() => reject(new Error("Body timeout")), 8000))
+        ]);
+      }
+
+      if (assetResult) {
+        if (assetCache.size > 200) {
+          const oldestKey = assetCache.keys().next().value;
+          assetCache.delete(oldestKey);
+        }
+        assetCache.set(cacheKey, assetResult);
+      }
+      return assetResult;
+    } catch (err) {
+      failedAssetCache.set(cacheKey, Date.now());
+      logProxyConsole(`[ FAIL ] ${url} - ${err.message || err}`);
+      return null;
+    } finally {
+      inFlightAssetTunnel.delete(cacheKey);
+    }
+  })();
+
+  inFlightAssetTunnel.set(cacheKey, task);
+  return await task;
 }
 
 function rewriteCssRelativeUrls(cssText, baseUrl) {
@@ -1141,14 +1318,14 @@ async function resolveCssImports(cssText, baseUrl, depth = 0, seen = new Set()) 
 }
 
 async function inlineCssUrls(cssText, baseUrl) {
-  if (!cssText || typeof cssText !== "string") return cssText;
+  if (!cssText || typeof cssText !== "string" || cssText.length > 2000000) return cssText;
   const urlRegex = /url\(\s*(?:'([^']*)'|"([^"]*)"|([^)'"\s]+))\s*\)/gi;
   const matches = [...cssText.matchAll(urlRegex)];
   const uniqueUrls = new Set();
 
   for (const match of matches) {
     const rawUrl = (match[1] !== undefined ? match[1] : (match[2] !== undefined ? match[2] : match[3])) || "";
-    if (!rawUrl || rawUrl.startsWith("data:") || rawUrl.startsWith("blob:") || rawUrl.startsWith("#")) continue;
+    if (!rawUrl || rawUrl.startsWith("data:") || rawUrl.startsWith("blob:") || rawUrl.startsWith("#") || rawUrl.startsWith("javascript:")) continue;
     uniqueUrls.add(rawUrl);
   }
 
@@ -1161,7 +1338,11 @@ async function inlineCssUrls(cssText, baseUrl) {
 
   async function worker() {
     while (idx < urlList.length) {
-      const rawUrl = urlList[idx++];
+      const cur = idx++;
+      const rawUrl = urlList[cur];
+      if (cur > 0 && cur % CONCURRENCY === 0) {
+        await new Promise(r => setTimeout(r, 0));
+      }
       const resolved = resolveRelative(rawUrl, baseUrl);
       const dataUri = await fetchAssetTunnel(resolved, true);
       if (dataUri) resolvedMap.set(rawUrl, dataUri);
@@ -1169,6 +1350,8 @@ async function inlineCssUrls(cssText, baseUrl) {
   }
 
   await Promise.all(Array.from({ length: Math.min(CONCURRENCY, urlList.length) }, worker));
+
+  if (resolvedMap.size === 0) return cssText;
 
   return cssText.replace(urlRegex, (full, q1, q2, q3) => {
     const rawUrl = (q1 !== undefined ? q1 : (q2 !== undefined ? q2 : q3)) || "";
@@ -1196,7 +1379,7 @@ async function waitForIframeDocument(iframeTarget, expectedBlobUrl) {
   }
 }
 
-async function inlineSubresourcesSequentially(doc, baseUrl, iframeTarget) {
+async function inlineSubresources(doc, baseUrl, iframeTarget) {
   const inlineCssToggleEl = document.getElementById("inlineCssToggle");
   const inlineCssEnabled = inlineCssToggleEl ? inlineCssToggleEl.textContent.includes("ON") : true;
 
@@ -1214,8 +1397,19 @@ async function inlineSubresourcesSequentially(doc, baseUrl, iframeTarget) {
     return;
   }
 
+  const expectedBlobUrl = iframeTarget?.dataset?.blobUrl || "";
+  const isStale = () => !iframeTarget || (expectedBlobUrl && iframeTarget.dataset?.blobUrl !== expectedBlobUrl);
+  let cachedLiveDoc = null;
+  const getLiveDoc = async () => {
+    if (isStale()) return null;
+    if (cachedLiveDoc && cachedLiveDoc.defaultView) return cachedLiveDoc;
+    cachedLiveDoc = await waitForIframeDocument(iframeTarget, expectedBlobUrl);
+    return cachedLiveDoc;
+  };
+
   let completed = 0;
   const reportProgress = () => {
+    if (isStale()) return;
     completed++;
     remaining--;
     updateRemainingDisplay(remaining);
@@ -1223,58 +1417,82 @@ async function inlineSubresourcesSequentially(doc, baseUrl, iframeTarget) {
     if (statusText) statusText.textContent = `${pct}%`;
   };
 
-  const expectedBlobUrl = iframeTarget?.dataset?.blobUrl || "";
-
-  for (const styleEl of preInlinedStyles) {
-    const cssBase = styleEl.getAttribute("data-proxy-css-base") || baseUrl;
-    const styleId = styleEl.getAttribute("data-proxy-style-id");
-    const updatedCss = await inlineCssUrls(styleEl.textContent || "", cssBase);
-    if (updatedCss && updatedCss !== styleEl.textContent) {
-      styleEl.textContent = updatedCss;
-      try {
-        const liveDoc = await waitForIframeDocument(iframeTarget, expectedBlobUrl);
-        if (liveDoc) {
-          const liveStyle = liveDoc.querySelector(`style[data-proxy-style-id="${CSS.escape(styleId)}"]`);
-          if (liveStyle) liveStyle.textContent = updatedCss;
-        }
-      } catch (_) {}
+  let preIdx = 0;
+  const CSS_CONCURRENCY = 4;
+  async function preStyleWorker() {
+    while (preIdx < preInlinedStyles.length) {
+      if (isStale()) return;
+      const styleEl = preInlinedStyles[preIdx++];
+      const cssBase = styleEl.getAttribute("data-proxy-css-base") || baseUrl;
+      const styleId = styleEl.getAttribute("data-proxy-style-id");
+      const updatedCss = await inlineCssUrls(styleEl.textContent || "", cssBase);
+      if (isStale()) return;
+      if (updatedCss && updatedCss !== styleEl.textContent) {
+        styleEl.textContent = updatedCss;
+        try {
+          const liveDoc = await getLiveDoc();
+          if (liveDoc) {
+            const liveStyle = liveDoc.querySelector(`style[data-proxy-style-id="${CSS.escape(styleId)}"]`);
+            if (liveStyle) {
+              liveStyle.setAttribute("data-proxy-css-inlined", "1");
+              liveStyle.textContent = updatedCss;
+            }
+          }
+        } catch (_) {}
+      }
+      reportProgress();
     }
-    reportProgress();
+  }
+  if (preInlinedStyles.length > 0) {
+    await Promise.all(Array.from({ length: Math.min(CSS_CONCURRENCY, preInlinedStyles.length) }, preStyleWorker));
   }
 
-  for (const link of linkTags) {
-    const href = link.getAttribute("href");
-    if (!href) {
-      reportProgress();
-      continue;
-    }
-    const absUrl = resolveRelative(href, baseUrl);
-    let rawCss = await fetchAssetTunnel(absUrl, false);
-    if (rawCss) {
-      rawCss = await resolveCssImports(rawCss, absUrl);
-      rawCss = await inlineCssUrls(rawCss, absUrl);
-      const styleTag = doc.createElement("style");
-      styleTag.textContent = rawCss;
-      link.replaceWith(styleTag);
+  let linkIdx = 0;
+  async function linkWorker() {
+    while (linkIdx < linkTags.length) {
+      if (isStale()) return;
+      const link = linkTags[linkIdx++];
+      const href = link.getAttribute("href");
+      if (!href) {
+        reportProgress();
+        continue;
+      }
+      const absUrl = resolveRelative(href, baseUrl);
+      let rawCss = await fetchAssetTunnel(absUrl, false);
+      if (isStale()) return;
+      if (rawCss) {
+        rawCss = await resolveCssImports(rawCss, absUrl);
+        if (isStale()) return;
+        rawCss = await inlineCssUrls(rawCss, absUrl);
+        if (isStale()) return;
+        const styleTag = doc.createElement("style");
+        styleTag.textContent = rawCss;
+        link.replaceWith(styleTag);
 
-      try {
-        const liveDoc = await waitForIframeDocument(iframeTarget, expectedBlobUrl);
-        if (liveDoc) {
-          const liveLink = liveDoc.querySelector(`link[href="${CSS.escape(href)}"]`);
-          const liveStyle = liveDoc.createElement("style");
-          liveStyle.textContent = rawCss;
-          if (liveLink) liveLink.replaceWith(liveStyle);
-          else if (liveDoc.head || liveDoc.documentElement) (liveDoc.head || liveDoc.documentElement).appendChild(liveStyle);
-        }
-      } catch (_) {}
+        try {
+          const liveDoc = await getLiveDoc();
+          if (liveDoc) {
+            const liveLink = liveDoc.querySelector(`link[href="${CSS.escape(href)}"]`);
+            const liveStyle = liveDoc.createElement("style");
+            liveStyle.setAttribute("data-proxy-css-inlined", "1");
+            liveStyle.textContent = rawCss;
+            if (liveLink) liveLink.replaceWith(liveStyle);
+            else if (liveDoc.head || liveDoc.documentElement) (liveDoc.head || liveDoc.documentElement).appendChild(liveStyle);
+          }
+        } catch (_) {}
+      }
+      reportProgress();
     }
-    reportProgress();
+  }
+  if (linkTags.length > 0) {
+    await Promise.all(Array.from({ length: Math.min(CSS_CONCURRENCY, linkTags.length) }, linkWorker));
   }
 
   let imgIdx = 0;
   const IMG_CONCURRENCY = 6;
   async function imgWorker() {
     while (imgIdx < imgTags.length) {
+      if (isStale()) return;
       const img = imgTags[imgIdx++];
       const src = img.getAttribute("src");
       if (!src || src.startsWith("data:") || src.startsWith("blob:")) {
@@ -1282,15 +1500,30 @@ async function inlineSubresourcesSequentially(doc, baseUrl, iframeTarget) {
         continue;
       }
       const absUrl = resolveRelative(src, baseUrl);
+      let preLiveImg = null;
+      try {
+        const liveDoc = await getLiveDoc();
+        if (liveDoc) {
+          preLiveImg = liveDoc.querySelector(`img[src="${CSS.escape(src)}"], img[data-proxied-src="${CSS.escape(absUrl)}"]`);
+          if (preLiveImg && preLiveImg.hasAttribute("data-proxied-loaded")) {
+            reportProgress();
+            continue;
+          }
+        }
+      } catch (_) {}
+
       const dataUri = await fetchAssetTunnel(absUrl, true);
+      if (isStale()) return;
       if (dataUri) {
         img.setAttribute("src", dataUri);
         img.removeAttribute("srcset");
         try {
-          const liveDoc = await waitForIframeDocument(iframeTarget, expectedBlobUrl);
+          const liveDoc = await getLiveDoc();
           if (liveDoc) {
-            const liveImg = liveDoc.querySelector(`img[src="${CSS.escape(src)}"], img[data-proxied-src="${CSS.escape(absUrl)}"]`);
-            if (liveImg) {
+            const liveImg = preLiveImg || liveDoc.querySelector(`img[src="${CSS.escape(src)}"], img[data-proxied-src="${CSS.escape(absUrl)}"]`);
+            if (liveImg && !liveImg.hasAttribute("data-proxied-loaded")) {
+              liveImg.setAttribute("data-proxy-inlined", "1");
+              liveImg.setAttribute("data-proxied-loaded", "1");
               liveImg.setAttribute("src", dataUri);
               liveImg.removeAttribute("srcset");
             }
@@ -1307,16 +1540,21 @@ async function inlineSubresourcesSequentially(doc, baseUrl, iframeTarget) {
   let styleIdx = 0;
   async function styleAttrWorker() {
     while (styleIdx < styledEls.length) {
+      if (isStale()) return;
       const el = styledEls[styleIdx++];
       const rawStyle = el.getAttribute("style") || "";
       const inlinedStyle = await inlineCssUrls(rawStyle, baseUrl);
+      if (isStale()) return;
       if (inlinedStyle && inlinedStyle !== rawStyle) {
         el.setAttribute("style", inlinedStyle);
         try {
-          const liveDoc = await waitForIframeDocument(iframeTarget, expectedBlobUrl);
+          const liveDoc = await getLiveDoc();
           if (liveDoc) {
             const liveEl = liveDoc.querySelector(`[style="${CSS.escape(rawStyle)}"]`);
-            if (liveEl) liveEl.setAttribute("style", inlinedStyle);
+            if (liveEl) {
+              liveEl.setAttribute("data-proxy-style-inlined", "1");
+              liveEl.setAttribute("style", inlinedStyle);
+            }
           }
         } catch (_) {}
       }
@@ -1327,7 +1565,10 @@ async function inlineSubresourcesSequentially(doc, baseUrl, iframeTarget) {
     await Promise.all(Array.from({ length: Math.min(IMG_CONCURRENCY, styledEls.length) }, styleAttrWorker));
   }
 
-  updateRemainingDisplay(0);
+  if (!isStale()) {
+    updateRemainingDisplay(0);
+    if (statusText) statusText.textContent = `100%`;
+  }
 }
 
 function buildClientShim(targetUrl) {
@@ -1448,28 +1689,88 @@ function buildClientShim(targetUrl) {
         const OrigIntersectionObserver = window.IntersectionObserver;
         if (OrigIntersectionObserver) {
           window.IntersectionObserver = function(callback, options) {
-            const instance = new OrigIntersectionObserver(callback, options);
+            const pendingTargets = new Set();
+            let checkTimer = null;
+
+            const instance = new OrigIntersectionObserver(function(nativeEntries) {
+              if (Array.isArray(nativeEntries)) {
+                for (const ent of nativeEntries) {
+                  if (ent && ent.isIntersecting && ent.target) {
+                    pendingTargets.delete(ent.target);
+                  }
+                }
+              }
+              return callback.apply(this, arguments);
+            }, options);
+
             const origObserve = instance.observe.bind(instance);
-            instance.observe = function(target) {
-              origObserve(target);
-              if (target && target instanceof Element) {
-                setTimeout(() => {
-                  try {
-                    const rect = target.getBoundingClientRect();
-                    callback([{
+            const origUnobserve = instance.unobserve.bind(instance);
+            const origDisconnect = instance.disconnect.bind(instance);
+
+            const checkTargets = () => {
+              checkTimer = null;
+              const entries = [];
+              const margin = 400;
+              const vpW = window.innerWidth || document.documentElement.clientWidth || 1024;
+              const vpH = window.innerHeight || document.documentElement.clientHeight || 768;
+              const rootRect = options && options.root && typeof options.root.getBoundingClientRect === 'function'
+                ? options.root.getBoundingClientRect()
+                : { top: 0, left: 0, width: vpW, height: vpH, bottom: vpH, right: vpW };
+
+              for (const target of pendingTargets) {
+                if (!target || !target.isConnected) {
+                  pendingTargets.delete(target);
+                  continue;
+                }
+                try {
+                  const rect = target.getBoundingClientRect();
+                  const visible = rect.bottom >= (rootRect.top - margin) &&
+                                  rect.top <= (rootRect.bottom + margin) &&
+                                  rect.right >= (rootRect.left - margin) &&
+                                  rect.left <= (rootRect.right + margin);
+                  if (visible) {
+                    pendingTargets.delete(target);
+                    entries.push({
                       target: target,
                       isIntersecting: true,
                       intersectionRatio: 1.0,
                       boundingClientRect: rect,
                       intersectionRect: rect,
-                      rootBounds: options && options.root ? options.root.getBoundingClientRect() : {
-                        top: 0, left: 0, width: window.innerWidth, height: window.innerHeight, bottom: window.innerHeight, right: window.innerWidth
-                      },
+                      rootBounds: rootRect,
                       time: performance.now()
-                    }], instance);
-                  } catch (err) {}
-                }, 50);
+                    });
+                  }
+                } catch (err) {}
               }
+              if (entries.length > 0) {
+                try { callback(entries, instance); } catch (err) {}
+              }
+            };
+
+            const scheduleCheck = () => {
+              if (pendingTargets.size === 0 || checkTimer) return;
+              checkTimer = setTimeout(checkTargets, 60);
+            };
+
+            window.addEventListener('scroll', scheduleCheck, { passive: true, capture: true });
+            window.addEventListener('resize', scheduleCheck, { passive: true });
+
+            instance.observe = function(target) {
+              origObserve(target);
+              if (target && target instanceof Element) {
+                pendingTargets.add(target);
+                scheduleCheck();
+              }
+            };
+            instance.unobserve = function(target) {
+              pendingTargets.delete(target);
+              return origUnobserve(target);
+            };
+            instance.disconnect = function() {
+              pendingTargets.clear();
+              window.removeEventListener('scroll', scheduleCheck, { capture: true });
+              window.removeEventListener('resize', scheduleCheck);
+              return origDisconnect();
             };
             return instance;
           };
@@ -1564,11 +1865,11 @@ function buildClientShim(targetUrl) {
       function sanitizeCode(code) {
         if (!code || typeof code !== 'string') return code;
         return code
-          .replace(/(top\\.location|window\\.top\\.location|parent\\.location)\\s*=/gi, "window.__dummyLocation =")
-          .replace(/\\bwindow\\.top\\b/g, "window.self")
-          .replace(/\\bwindow\\.location\\b/g, "window.__proxyLocation")
-          .replace(/\\bdocument\\.location\\b/g, "window.__proxyLocation")
-          .replace(/(?<![\\w$.])location\\.(href|protocol|host|hostname|port|pathname|search|hash|origin|assign|replace|reload)\\b/g, "__proxyLocation.$1");
+          .replace(/(?<![\\w$.])(top\\.location|window\\.top\\.location|parent\\.location|window\\.parent\\.location)\\s*=/gi, "window.__dummyLocation =")
+          .replace(/(?<![\\w$.])(window|self|globalThis)\\.(top|parent)\\b/g, "$1.self")
+          .replace(/(?<![\\w$.])(window|document|self|globalThis)\\.self\\.location\\b/g, "__proxyLocation")
+          .replace(/(?<![\\w$.])(window|document|self|globalThis|top|parent)\\.location\\b/g, "__proxyLocation")
+          .replace(/(?<![\\w$.])location\\.(href|protocol|host|hostname|port|pathname|search|hash|origin|assign|replace|reload|toString|ancestorOrigins)\\b/g, "__proxyLocation.$1");
       }
 
       ${unescapeJsStringLiteral.toString().replace(/<\/script/gi, "<\\/script")}
@@ -1671,7 +1972,7 @@ function buildClientShim(targetUrl) {
             updateVirtualLocation(u.href, true);
           } catch (e) {}
         },
-        get origin() { return parsedTarget.origin; },
+        get origin() { return parsedTarget.origin; }, get ancestorOrigins() { return { length: 0, item: () => null, contains: () => false }; },
         assign: (url) => { __proxyLocation.href = url; },
         replace: (url) => { __proxyLocation.href = url; },
         reload: () => window.parent.postMessage({ type: 'PROXY_NAV', url: currentTargetUrl }, '*'),
@@ -1797,10 +2098,77 @@ function buildClientShim(targetUrl) {
       }
 
       async function executeTunnelRequest(reqUrl, options) {
+        const srcInit = options && typeof options === "object" ? options : {};
+        const safeHeaders = {};
+        if (srcInit.headers) {
+          try {
+            if (typeof srcInit.headers.forEach === "function") {
+              srcInit.headers.forEach((v, k) => { safeHeaders[k] = v; });
+            } else if (Array.isArray(srcInit.headers)) {
+              srcInit.headers.forEach(([k, v]) => { safeHeaders[k] = v; });
+            } else if (typeof srcInit.headers === "object") {
+              Object.assign(safeHeaders, srcInit.headers);
+            }
+          } catch (e) {}
+        }
+
+        const hasHeader = (name) => Object.keys(safeHeaders).some(k => k.toLowerCase() === name);
+        const setHeaderCI = (name, val) => {
+          Object.keys(safeHeaders).forEach(k => {
+            if (k.toLowerCase() === name.toLowerCase()) delete safeHeaders[k];
+          });
+          safeHeaders[name] = val;
+        };
+
+        const method = String(srcInit.method || "GET").toUpperCase();
+        let safeBody = (method === "GET" || method === "HEAD") ? undefined : srcInit.body;
+        if (safeBody === null || safeBody === undefined) {
+          safeBody = undefined;
+        } else if (typeof URLSearchParams !== "undefined" && safeBody instanceof URLSearchParams) {
+          safeBody = safeBody.toString();
+          if (!hasHeader("content-type")) setHeaderCI("Content-Type", "application/x-www-form-urlencoded;charset=UTF-8");
+        } else if (typeof FormData !== "undefined" && safeBody instanceof FormData) {
+          const bodyResp = new Response(safeBody);
+          const formCt = bodyResp.headers.get("content-type");
+          if (formCt) setHeaderCI("Content-Type", formCt);
+          safeBody = new Uint8Array(await bodyResp.arrayBuffer());
+        } else if ((typeof Blob !== "undefined" && safeBody instanceof Blob) || (typeof ReadableStream !== "undefined" && safeBody instanceof ReadableStream)) {
+          if (typeof Blob !== "undefined" && safeBody instanceof Blob && safeBody.type && !hasHeader("content-type")) {
+            setHeaderCI("Content-Type", safeBody.type);
+          }
+          safeBody = new Uint8Array(await new Response(safeBody).arrayBuffer());
+        } else if (safeBody instanceof ArrayBuffer) {
+          safeBody = new Uint8Array(safeBody.slice(0));
+        } else if (ArrayBuffer.isView(safeBody)) {
+          safeBody = new Uint8Array(safeBody.buffer.slice(safeBody.byteOffset, safeBody.byteOffset + safeBody.byteLength));
+        } else if (typeof safeBody !== "string") {
+          safeBody = String(safeBody);
+        }
+
         const curl = getLibcurl();
         if (curl && typeof curl.fetch === "function") {
-          return await curl.fetch(reqUrl, options);
+          const curlOptions = { method: method, headers: safeHeaders };
+          if (safeBody !== undefined) {
+            if (safeBody instanceof Uint8Array) {
+              try {
+                if (window.parent && window.parent.Uint8Array && !(safeBody instanceof window.parent.Uint8Array)) {
+                  curlOptions.body = new window.parent.Uint8Array(safeBody);
+                } else {
+                  curlOptions.body = safeBody;
+                }
+              } catch (_) {
+                curlOptions.body = safeBody;
+              }
+            } else {
+              curlOptions.body = safeBody;
+            }
+          }
+          if (srcInit.signal) curlOptions.signal = srcInit.signal;
+          return await curl.fetch(reqUrl, curlOptions);
         }
+
+        const postOptions = { method: method, headers: safeHeaders };
+        if (safeBody !== undefined) postOptions.body = safeBody;
 
         return await new Promise((resolve, reject) => {
           const reqId = Math.random().toString(36).slice(2) + Date.now();
@@ -1831,7 +2199,7 @@ function buildClientShim(targetUrl) {
             type: "PROXY_FETCH_REQUEST",
             id: reqId,
             url: reqUrl,
-            init: options
+            init: postOptions
           }, "*");
         });
       }
@@ -2039,9 +2407,55 @@ function buildClientShim(targetUrl) {
           '    var abs = u;',
           '    try { abs = new _OrigWURL(u, __wUrl).href; } catch(e) {}',
           '    var id = Math.random().toString(36).slice(2) + Date.now();',
+          '    var wInit = init || {};',
+          '    var wMethod = String(wInit.method || (input && typeof input === "object" && input.method ? input.method : "GET")).toUpperCase();',
+          '    var wHeaders = {};',
+          '    var copyWHeaders = function(h) {',
+          '      if (!h) return;',
+          '      try {',
+          '        if (typeof h.forEach === "function") h.forEach(function(v, k) { wHeaders[k] = v; });',
+          '        else if (Array.isArray(h)) h.forEach(function(pair) { wHeaders[pair[0]] = pair[1]; });',
+          '        else if (typeof h === "object") Object.assign(wHeaders, h);',
+          '      } catch(e) {}',
+          '    };',
+          '    if (input && typeof input === "object" && input.headers) copyWHeaders(input.headers);',
+          '    if (wInit.headers) copyWHeaders(wInit.headers);',
+          '    var hasWHeader = function(n) { return Object.keys(wHeaders).some(function(k) { return k.toLowerCase() === n; }); };',
+          '    var setWHeaderCI = function(n, v) { Object.keys(wHeaders).forEach(function(k) { if (k.toLowerCase() === n.toLowerCase()) delete wHeaders[k]; }); wHeaders[n] = v; };',
+          '    var wBody = (wMethod === "GET" || wMethod === "HEAD") ? undefined : (wInit.body !== undefined ? wInit.body : (input && typeof input === "object" && input.body ? input.body : undefined));',
+          '    var bodyPromise;',
+          '    if (wBody === null || wBody === undefined) {',
+          '      bodyPromise = Promise.resolve(undefined);',
+          '    } else if (typeof wBody === "string") {',
+          '      bodyPromise = Promise.resolve(wBody);',
+          '    } else if (typeof URLSearchParams !== "undefined" && wBody instanceof URLSearchParams) {',
+          '      if (!hasWHeader("content-type")) setWHeaderCI("Content-Type", "application/x-www-form-urlencoded;charset=UTF-8");',
+          '      bodyPromise = Promise.resolve(wBody.toString());',
+          '    } else if (typeof FormData !== "undefined" && wBody instanceof FormData) {',
+          '      var fResp = new Response(wBody);',
+          '      var fCt = fResp.headers.get("content-type");',
+          '      if (fCt) setWHeaderCI("Content-Type", fCt);',
+          '      bodyPromise = fResp.arrayBuffer().then(function(ab) { return new Uint8Array(ab); });',
+          '    } else if ((typeof Blob !== "undefined" && wBody instanceof Blob) || (typeof ReadableStream !== "undefined" && wBody instanceof ReadableStream)) {',
+          '      if (typeof Blob !== "undefined" && wBody instanceof Blob && wBody.type && !hasWHeader("content-type")) setWHeaderCI("Content-Type", wBody.type);',
+          '      bodyPromise = new Response(wBody).arrayBuffer().then(function(ab) { return new Uint8Array(ab); });',
+          '    } else if (wBody instanceof ArrayBuffer) {',
+          '      bodyPromise = Promise.resolve(new Uint8Array(wBody.slice(0)));',
+          '    } else if (ArrayBuffer.isView(wBody)) {',
+          '      bodyPromise = Promise.resolve(new Uint8Array(wBody.buffer.slice(wBody.byteOffset, wBody.byteOffset + wBody.byteLength)));',
+          '    } else {',
+          '      bodyPromise = Promise.resolve(String(wBody));',
+          '    }',
           '    return new Promise(function(resolve, reject) {',
           '      _pendingWFetch.set(id, { resolve: resolve, reject: reject });',
-          '      self.postMessage({ __proxyWorkerFetch: id, url: abs, init: init ? { method: init.method, headers: init.headers, body: init.body } : {} });',
+          '      bodyPromise.then(function(safeWBody) {',
+          '        var postInit = { method: wMethod, headers: wHeaders };',
+          '        if (safeWBody !== undefined) postInit.body = safeWBody;',
+          '        self.postMessage({ __proxyWorkerFetch: id, url: abs, init: postInit });',
+          '      }).catch(function(err) {',
+          '        _pendingWFetch.delete(id);',
+          '        reject(err);',
+          '      });',
           '    });',
           '  };',
           '  if (self.Request) {',
@@ -2259,9 +2673,15 @@ function buildClientShim(targetUrl) {
 
       function neutralizeExternalCssUrls(text) {
         if (!text || typeof text !== 'string') return text;
-        return text.replace(CSS_URL_RE, (full, q1, q2, q3) => {
+        return text.replace(CSS_URL_RE, (full, q1, q2, q3, offset) => {
           const raw = (q1 !== undefined ? q1 : (q2 !== undefined ? q2 : q3)) || '';
           if (!raw || isInternalUrl(raw)) return full;
+          const lastFontFace = text.lastIndexOf('@font-face', offset);
+          const lastCloseBrace = text.lastIndexOf('}', offset);
+          const suffix = text.slice(offset + full.length, offset + full.length + 40);
+          if (/\\.(?:woff2?|ttf|otf|eot)(?:[?#]|$)/i.test(raw) || lastFontFace > lastCloseBrace || /^\\s*format\\s*\\(/i.test(suffix)) {
+            return 'url("#proxy-pending")';
+          }
           return 'url("data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7")';
         });
       }
@@ -2638,7 +3058,7 @@ function buildClientShim(targetUrl) {
         } else if (typeof SVGImageElement !== 'undefined' && this instanceof SVGImageElement) {
           if (lname === 'href' || lname === 'xlink:href') { loadProxiedSvgImage(this, name, val, null); return; }
         }
-        if (lname === 'style' && typeof val === 'string' && hasExternalCssUrl(val)) {
+        if (lname === 'style' && typeof val === 'string' && !origHasAttribute.call(this, 'data-proxy-style-inlined') && hasExternalCssUrl(val)) {
           applyInlineStyleTextProxied(this, val);
           return;
         }
@@ -2823,44 +3243,83 @@ function buildClientShim(targetUrl) {
         if (!root || typeof root.querySelectorAll !== 'function') return;
         const nodes = [];
         if (root.nodeType === 1) nodes.push(root);
-        root.querySelectorAll('img, source, image, style, link, [data-proxied-pending-src], [data-proxied-pending-srcset], [data-proxied-pending-href], [data-proxied-pending-style], [data-proxied-pending-css], [data-proxied-pending-stylesheet], [style]').forEach((el) => nodes.push(el));
+        root.querySelectorAll('img, source, image, style, link, script, [data-proxied-pending-src], [data-proxied-pending-srcset], [data-proxied-pending-href], [data-proxied-pending-style], [data-proxied-pending-css], [data-proxied-pending-stylesheet], [style]').forEach((el) => nodes.push(el));
 
         for (const el of nodes) {
           const tag = el.tagName ? el.tagName.toUpperCase() : '';
 
-          const pendingSrc = origGetAttribute.call(el, 'data-proxied-pending-src');
-          if (pendingSrc) {
-            origRemoveAttribute.call(el, 'data-proxied-pending-src');
-            if (tag === 'IMG') loadProxiedImgSrc(el, pendingSrc);
-            else if (tag === 'SOURCE') loadProxiedSourceEl(el, 'src', pendingSrc);
-          } else if (tag === 'IMG') {
-            const rawSrc = origGetAttribute.call(el, 'src');
-            if (rawSrc && !isInternalUrl(rawSrc) && origGetAttribute.call(el, 'data-proxied-src') !== resolveTarget(rawSrc)) {
-              loadProxiedImgSrc(el, rawSrc);
+          if (tag === 'SCRIPT' && !el.__proxyScriptProcessed) {
+            const rawScriptSrc = origGetAttribute.call(el, 'src');
+            if (rawScriptSrc && !isInternalUrl(rawScriptSrc) && !origGetAttribute.call(el, 'data-proxied-src')) {
+              el.__proxyScriptProcessed = true;
+              const absScriptSrc = resolveTarget(rawScriptSrc);
+              origSetAttribute.call(el, 'data-proxied-src', absScriptSrc);
+              origRemoveAttribute.call(el, 'src');
+              executeTunnelRequest(absScriptSrc, { method: 'GET' })
+                .then(async (res) => {
+                  if (res && typeof res.status === 'number' && res.status >= 400) throw new Error('HTTP ' + res.status);
+                  const buf = await res.arrayBuffer();
+                  const rawJs = new TextDecoder().decode(buf);
+                  const runner = origCreateElement('script');
+                  if (el.type) runner.type = el.type;
+                  if (el.noModule) runner.noModule = el.noModule;
+                  runner.setAttribute('data-proxied-src', absScriptSrc);
+                  runner.__proxyScriptProcessed = true;
+                  runner.textContent = sanitizeCode(rewriteScriptCodeInShim(rawJs, absScriptSrc));
+                  activeCurrentScript = el;
+                  (document.head || document.documentElement).appendChild(runner);
+                  activeCurrentScript = null;
+                  if (runner.type !== 'module') runner.remove();
+                  el.dispatchEvent(new Event('load'));
+                  if (typeof el.onload === 'function') {
+                    try { el.onload(new Event('load')); } catch (_) {}
+                  }
+                })
+                .catch(() => {
+                  el.dispatchEvent(new Event('error'));
+                  if (typeof el.onerror === 'function') {
+                    try { el.onerror(new Event('error')); } catch (_) {}
+                  }
+                });
             }
-          } else if (tag === 'SOURCE') {
-            const rawSrc = origGetAttribute.call(el, 'src');
-            if (rawSrc && !isInternalUrl(rawSrc) && origGetAttribute.call(el, 'data-proxied-src') !== resolveTarget(rawSrc)) {
-              loadProxiedSourceEl(el, 'src', rawSrc);
-            }
+            continue;
           }
 
-          const pendingSrcset = origGetAttribute.call(el, 'data-proxied-pending-srcset');
-          if (pendingSrcset) {
-            origRemoveAttribute.call(el, 'data-proxied-pending-srcset');
-            if (tag === 'IMG') loadProxiedImgSrcset(el, pendingSrcset);
-            else if (tag === 'SOURCE') loadProxiedSourceEl(el, 'srcset', pendingSrcset);
-          } else if (tag === 'IMG') {
-            const rawSrcset = origGetAttribute.call(el, 'srcset');
-            if (rawSrcset && !isInternalUrl(rawSrcset)) {
-              origRemoveAttribute.call(el, 'srcset');
-              loadProxiedImgSrcset(el, rawSrcset);
+          if (!(tag === 'IMG' && (origHasAttribute.call(el, 'data-proxy-inlined') || origHasAttribute.call(el, 'data-proxied-loaded')))) {
+            const pendingSrc = origGetAttribute.call(el, 'data-proxied-pending-src');
+            if (pendingSrc) {
+              origRemoveAttribute.call(el, 'data-proxied-pending-src');
+              if (tag === 'IMG') loadProxiedImgSrc(el, pendingSrc);
+              else if (tag === 'SOURCE') loadProxiedSourceEl(el, 'src', pendingSrc);
+            } else if (tag === 'IMG') {
+              const rawSrc = origGetAttribute.call(el, 'src');
+              if (rawSrc && !isInternalUrl(rawSrc) && origGetAttribute.call(el, 'data-proxied-src') !== resolveTarget(rawSrc)) {
+                loadProxiedImgSrc(el, rawSrc);
+              }
+            } else if (tag === 'SOURCE') {
+              const rawSrc = origGetAttribute.call(el, 'src');
+              if (rawSrc && !isInternalUrl(rawSrc) && origGetAttribute.call(el, 'data-proxied-src') !== resolveTarget(rawSrc)) {
+                loadProxiedSourceEl(el, 'src', rawSrc);
+              }
             }
-          } else if (tag === 'SOURCE') {
-            const rawSrcset = origGetAttribute.call(el, 'srcset');
-            if (rawSrcset && !isInternalUrl(rawSrcset)) {
-              origRemoveAttribute.call(el, 'srcset');
-              loadProxiedSourceEl(el, 'srcset', rawSrcset);
+
+            const pendingSrcset = origGetAttribute.call(el, 'data-proxied-pending-srcset');
+            if (pendingSrcset) {
+              origRemoveAttribute.call(el, 'data-proxied-pending-srcset');
+              if (tag === 'IMG') loadProxiedImgSrcset(el, pendingSrcset);
+              else if (tag === 'SOURCE') loadProxiedSourceEl(el, 'srcset', pendingSrcset);
+            } else if (tag === 'IMG') {
+              const rawSrcset = origGetAttribute.call(el, 'srcset');
+              if (rawSrcset && !isInternalUrl(rawSrcset)) {
+                origRemoveAttribute.call(el, 'srcset');
+                loadProxiedImgSrcset(el, rawSrcset);
+              }
+            } else if (tag === 'SOURCE') {
+              const rawSrcset = origGetAttribute.call(el, 'srcset');
+              if (rawSrcset && !isInternalUrl(rawSrcset)) {
+                origRemoveAttribute.call(el, 'srcset');
+                loadProxiedSourceEl(el, 'srcset', rawSrcset);
+              }
             }
           }
 
@@ -2875,35 +3334,43 @@ function buildClientShim(targetUrl) {
             }
           }
 
-          const pendingStyle = origGetAttribute.call(el, 'data-proxied-pending-style');
-          if (pendingStyle) {
-            origRemoveAttribute.call(el, 'data-proxied-pending-style');
-            applyInlineStyleTextProxied(el, pendingStyle);
-          } else {
-            const st = origGetAttribute.call(el, 'style');
-            if (st && hasExternalCssUrl(st)) {
-              applyInlineStyleTextProxied(el, st);
+          if (!origHasAttribute.call(el, 'data-proxy-style-inlined')) {
+            const pendingStyle = origGetAttribute.call(el, 'data-proxied-pending-style');
+            if (pendingStyle) {
+              origRemoveAttribute.call(el, 'data-proxied-pending-style');
+              origSetAttribute.call(el, 'data-proxy-style-inlined', '1');
+              applyInlineStyleTextProxied(el, pendingStyle);
+            } else {
+              const st = origGetAttribute.call(el, 'style');
+              if (st && hasExternalCssUrl(st)) {
+                origSetAttribute.call(el, 'data-proxy-style-inlined', '1');
+                applyInlineStyleTextProxied(el, st);
+              }
             }
           }
 
-          const pendingCss = origGetAttribute.call(el, 'data-proxied-pending-css');
-          if (pendingCss) {
-            origRemoveAttribute.call(el, 'data-proxied-pending-css');
-            const tok = (el.__styleCssToken = (el.__styleCssToken || 0) + 1);
-            inlineCssUrlsInShim(pendingCss, TARGET_URL).then((inlined) => {
-              if (el.__styleCssToken !== tok) return;
-              el.textContent = inlined;
-            }).catch(() => {});
-          } else if (tag === 'STYLE') {
-            const css = el.textContent || '';
-            if (hasExternalCssUrl(css)) {
-              const cssBase = origGetAttribute.call(el, 'data-proxy-css-base') || TARGET_URL;
+          if (!origHasAttribute.call(el, 'data-proxy-css-inlined')) {
+            const pendingCss = origGetAttribute.call(el, 'data-proxied-pending-css');
+            if (pendingCss) {
+              origRemoveAttribute.call(el, 'data-proxied-pending-css');
+              origSetAttribute.call(el, 'data-proxy-css-inlined', '1');
               const tok = (el.__styleCssToken = (el.__styleCssToken || 0) + 1);
-              el.textContent = neutralizeExternalCssUrls(css);
-              inlineCssUrlsInShim(css, cssBase).then((inlined) => {
+              inlineCssUrlsInShim(pendingCss, TARGET_URL).then((inlined) => {
                 if (el.__styleCssToken !== tok) return;
                 el.textContent = inlined;
               }).catch(() => {});
+            } else if (tag === 'STYLE') {
+              const css = el.textContent || '';
+              if (hasExternalCssUrl(css)) {
+                origSetAttribute.call(el, 'data-proxy-css-inlined', '1');
+                const cssBase = origGetAttribute.call(el, 'data-proxy-css-base') || TARGET_URL;
+                const tok = (el.__styleCssToken = (el.__styleCssToken || 0) + 1);
+                el.textContent = neutralizeExternalCssUrls(css);
+                inlineCssUrlsInShim(css, cssBase).then((inlined) => {
+                  if (el.__styleCssToken !== tok) return;
+                  el.textContent = inlined;
+                }).catch(() => {});
+              }
             }
           }
 
@@ -3023,6 +3490,15 @@ function buildClientShim(targetUrl) {
       });
 
       function startProxyDomObserver() {
+        window.__proxyRewriteEval = function(rawCode) {
+          const str = typeof rawCode === 'string' ? rawCode : String(rawCode || '');
+          if (!str.trim()) return str;
+          try {
+            return sanitizeCode(scanProxyScript(str, currentTargetUrl, false).chunks.join(''));
+          } catch (_) {
+            return str;
+          }
+        };
         const root = document.documentElement || document;
         if (!root) return;
         __proxyDomObserver.observe(root, {
@@ -3078,6 +3554,80 @@ function buildClientShim(targetUrl) {
 
         if (tag === 'script') {
           const origSetAttribute = el.setAttribute.bind(el);
+          const origScriptTextDesc = typeof HTMLScriptElement !== 'undefined' ? Object.getOwnPropertyDescriptor(HTMLScriptElement.prototype, 'text') : null;
+          const origNodeTextContentDesc = Object.getOwnPropertyDescriptor(Node.prototype, 'textContent');
+          const origScriptAppendChild = el.appendChild.bind(el);
+          const origScriptInsertBefore = el.insertBefore.bind(el);
+          const origScriptAppend = el.append ? el.append.bind(el) : null;
+          const isJsScriptEl = () => {
+            const t = (el.type || '').trim().toLowerCase().split(';')[0].trim();
+            return !t || ['text/javascript', 'application/javascript', 'application/ecmascript', 'text/ecmascript', 'text/jscript', 'module'].includes(t);
+          };
+          const rewriteInlineScriptText = (rawVal) => {
+            const str = rawVal === null || rawVal === undefined ? '' : String(rawVal);
+            if (!str.trim() || !isJsScriptEl() || origGetAttribute.call(el, 'data-proxy-rewritten')) return str;
+            if (/^\\s*[\\[{]/.test(str)) {
+              try { JSON.parse(str); return str; } catch (_) {}
+            }
+            origSetAttribute.call(el, 'data-proxy-rewritten', '1');
+            try {
+              return sanitizeCode(rewriteScriptCodeInShim(str, currentTargetUrl));
+            } catch (_) {
+              return str;
+            }
+          };
+          if (origScriptTextDesc && origScriptTextDesc.configurable !== false) {
+            Object.defineProperty(el, 'text', {
+              get: () => origScriptTextDesc.get ? origScriptTextDesc.get.call(el) : '',
+              set: (val) => {
+                const next = rewriteInlineScriptText(val);
+                if (origScriptTextDesc.set) origScriptTextDesc.set.call(el, next);
+              },
+              configurable: true
+            });
+          }
+          if (origNodeTextContentDesc && origNodeTextContentDesc.configurable !== false) {
+            Object.defineProperty(el, 'textContent', {
+              get: () => origNodeTextContentDesc.get ? origNodeTextContentDesc.get.call(el) : '',
+              set: (val) => {
+                const next = rewriteInlineScriptText(val);
+                if (origNodeTextContentDesc.set) origNodeTextContentDesc.set.call(el, next);
+              },
+              configurable: true
+            });
+          }
+          if (origInnerHTMLDesc && origInnerHTMLDesc.configurable !== false) {
+            Object.defineProperty(el, 'innerHTML', {
+              get: () => origInnerHTMLDesc.get ? origInnerHTMLDesc.get.call(el) : '',
+              set: (val) => {
+                const next = rewriteInlineScriptText(val);
+                if (origInnerHTMLDesc.set) origInnerHTMLDesc.set.call(el, next);
+              },
+              configurable: true
+            });
+          }
+          el.appendChild = function(node) {
+            if (node && node.nodeType === 3 && node.nodeValue) {
+              node.nodeValue = rewriteInlineScriptText(node.nodeValue);
+            }
+            return origScriptAppendChild(node);
+          };
+          el.insertBefore = function(node, ref) {
+            if (node && node.nodeType === 3 && node.nodeValue) {
+              node.nodeValue = rewriteInlineScriptText(node.nodeValue);
+            }
+            return origScriptInsertBefore(node, ref);
+          };
+          if (origScriptAppend) {
+            el.append = function() {
+              const args = Array.from(arguments).map(a => {
+                if (typeof a === 'string') return rewriteInlineScriptText(a);
+                if (a && a.nodeType === 3 && a.nodeValue) a.nodeValue = rewriteInlineScriptText(a.nodeValue);
+                return a;
+              });
+              return origScriptAppend.apply(el, args);
+            };
+          }
           let scriptSrc = '';
           Object.defineProperty(el, 'src', {
             get: () => scriptSrc || el.getAttribute('data-proxied-src') || '',
@@ -3103,7 +3653,7 @@ function buildClientShim(targetUrl) {
               }
               executeTunnelRequest(scriptSrc, { method: 'GET' })
                 .then(async (res) => {
-                  const buf = await res.arrayBuffer();
+                  if (res && typeof res.status === 'number' && res.status >= 400) throw new Error('HTTP ' + res.status); const buf = await res.arrayBuffer();
                   let code = new TextDecoder().decode(buf);
                   try {
                     const runner = origCreateElement('script');
@@ -3158,7 +3708,7 @@ function buildClientShim(targetUrl) {
             linkProcessed = true;
             if (relTokens.includes('stylesheet')) {
               executeTunnelRequest(linkHref, { method: 'GET' }).then(async res => {
-                const buf = await res.arrayBuffer();
+                if (res && typeof res.status === 'number' && res.status >= 400) throw new Error('HTTP ' + res.status); const buf = await res.arrayBuffer();
                 const rawCss = rewriteCssRelativeUrls(new TextDecoder().decode(buf), res.url || linkHref);
                 const css = await inlineCssUrlsInShim(rawCss, res.url || linkHref);
                 const s = origCreateElement('style');
@@ -3393,7 +3943,15 @@ function buildClientShim(targetUrl) {
       window.fetch = async function(input, init = {}) {
         let rawUrl = (typeof input === "string") ? input : (input && input.url ? input.url : String(input));
         if (!rawUrl || rawUrl.startsWith("data:") || rawUrl.startsWith("javascript:") || isBlobObjectUrl(rawUrl)) {
-          return origFetch.apply(window, arguments);
+          const localRes = await origFetch.apply(window, arguments);
+          if (localRes && !localRes.ok) {
+            window.parent.postMessage({
+              type: 'PROXY_CONSOLE_LOG',
+              level: 'HTTP',
+              text: localRes.status + ' ' + (localRes.statusText || '') + ' -> ' + rawUrl
+            }, '*');
+          }
+          return localRes;
         }
 
         const resolved = resolveTarget(rawUrl);
@@ -3420,14 +3978,58 @@ function buildClientShim(targetUrl) {
           } catch(e) {}
         }
 
-        if (!reqHeaders["User-Agent"] && !reqHeaders["user-agent"]) reqHeaders["User-Agent"] = SPOOFED_UA;
-        if (!reqHeaders["Referer"] && !reqHeaders["referer"]) reqHeaders["Referer"] = TARGET_URL;
-        if (!reqHeaders["Origin"] && !reqHeaders["origin"]) reqHeaders["Origin"] = parsedTarget.origin;
+        const hasReqHeader = (name) => Object.keys(reqHeaders).some(k => k.toLowerCase() === name);
+        const setReqHeaderCI = (name, val) => {
+          Object.keys(reqHeaders).forEach(k => {
+            if (k.toLowerCase() === name.toLowerCase()) delete reqHeaders[k];
+          });
+          reqHeaders[name] = val;
+        };
 
-        let body = (init && init.body !== undefined) ? init.body : (input && typeof input === "object" && input.body ? input.body : undefined);
-        if (body && typeof URLSearchParams !== "undefined" && body instanceof URLSearchParams) {
+        if (!hasReqHeader("user-agent")) reqHeaders["User-Agent"] = SPOOFED_UA;
+        if (!hasReqHeader("referer")) reqHeaders["Referer"] = TARGET_URL;
+        let resolvedOrigin = parsedTarget.origin;
+        let resolvedHost = parsedTarget.hostname;
+        try {
+          const uObj = new URL(resolved);
+          resolvedOrigin = uObj.origin;
+          resolvedHost = uObj.hostname.toLowerCase();
+        } catch (_) {}
+        if (!hasReqHeader("origin") && ((method !== "GET" && method !== "HEAD") || resolvedOrigin !== parsedTarget.origin)) {
+          reqHeaders["Origin"] = parsedTarget.origin;
+        }
+        try {
+          const baseDomain = parsedTarget.hostname.toLowerCase().replace(/^www\./, "");
+          if (!hasReqHeader("cookie") && document.cookie && (resolvedHost === baseDomain || resolvedHost.endsWith("." + baseDomain))) {
+            reqHeaders["Cookie"] = document.cookie;
+          }
+        } catch (_) {}
+
+        let body = (method === "GET" || method === "HEAD")
+          ? undefined
+          : ((init && init.body !== undefined) ? init.body : (input && typeof input === "object" && input.body ? input.body : undefined));
+
+        if (body === null || body === undefined) {
+          body = undefined;
+        } else if (typeof URLSearchParams !== "undefined" && body instanceof URLSearchParams) {
           body = body.toString();
-          if (!reqHeaders["Content-Type"]) reqHeaders["Content-Type"] = "application/x-www-form-urlencoded;charset=UTF-8";
+          if (!hasReqHeader("content-type")) setReqHeaderCI("Content-Type", "application/x-www-form-urlencoded;charset=UTF-8");
+        } else if (typeof FormData !== "undefined" && body instanceof FormData) {
+          const formResp = new Response(body);
+          const formCt = formResp.headers.get("content-type");
+          if (formCt) setReqHeaderCI("Content-Type", formCt);
+          body = new Uint8Array(await formResp.arrayBuffer());
+        } else if ((typeof Blob !== "undefined" && body instanceof Blob) || (typeof ReadableStream !== "undefined" && body instanceof ReadableStream)) {
+          if (typeof Blob !== "undefined" && body instanceof Blob && body.type && !hasReqHeader("content-type")) {
+            setReqHeaderCI("Content-Type", body.type);
+          }
+          body = new Uint8Array(await new Response(body).arrayBuffer());
+        } else if (body instanceof ArrayBuffer) {
+          body = new Uint8Array(body.slice(0));
+        } else if (ArrayBuffer.isView(body)) {
+          body = new Uint8Array(body.buffer.slice(body.byteOffset, body.byteOffset + body.byteLength));
+        } else if (typeof body !== "string") {
+          body = String(body);
         }
 
         let curUrl = resolved;
@@ -3453,24 +4055,50 @@ function buildClientShim(targetUrl) {
           break;
         }
 
-        const status = response.status || 200;
-        const statusText = response.statusText || "OK";
+        const status = (response && typeof response.status === "number") ? response.status : 200;
+        const statusText = (response && response.statusText) || "OK";
+        if (status < 200 || status > 599) {
+          window.parent.postMessage({
+            type: 'PROXY_CONSOLE_LOG',
+            level: 'HTTP',
+            text: status + ' ' + statusText + ' -> ' + method + ' ' + (response.url || curUrl)
+          }, '*');
+          throw new TypeError("Failed to fetch: invalid HTTP status " + status);
+        }
         const isNullBody = (status === 204 || status === 205 || status === 304);
         const buf = isNullBody ? null : await response.arrayBuffer();
+        if (status < 200 || status >= 300) {
+          let errBody = "";
+          if (buf && buf.byteLength > 0) {
+            try { errBody = " | " + new TextDecoder().decode(new Uint8Array(buf, 0, Math.min(buf.byteLength, 300))); } catch (_) {}
+          }
+          const reqLen = body ? (typeof body === "string" ? body.length : body.byteLength) : 0;
+          window.parent.postMessage({
+            type: 'PROXY_CONSOLE_LOG',
+            level: 'HTTP',
+            text: status + ' ' + statusText + ' -> ' + method + ' ' + (response.url || curUrl) + ' [sent=' + reqLen + 'B]' + errBody
+          }, '*');
+        }
 
         const respHeaders = new Headers();
+        const addRespHeader = (k, v) => {
+          if (!k) return;
+          const lk = String(k).toLowerCase();
+          if (lk === "set-cookie" || lk.startsWith(":")) return;
+          try { respHeaders.set(k, v); } catch (_) {}
+        };
         if (response.headers) {
           if (typeof response.headers.forEach === "function") {
-            response.headers.forEach((v, k) => respHeaders.set(k, v));
+            response.headers.forEach((v, k) => addRespHeader(k, v));
           } else if (Array.isArray(response.headers)) {
-            response.headers.forEach(([k, v]) => respHeaders.set(k, v));
+            response.headers.forEach(([k, v]) => addRespHeader(k, v));
           } else if (typeof response.headers.entries === "function" || (typeof Symbol !== "undefined" && response.headers[Symbol.iterator])) {
             for (const [k, v] of (response.headers.entries ? response.headers.entries() : response.headers)) {
-              respHeaders.set(k, v);
+              addRespHeader(k, v);
             }
           } else if (typeof response.headers === "object") {
             for (const k of Object.keys(response.headers)) {
-              respHeaders.set(k, response.headers[k]);
+              addRespHeader(k, response.headers[k]);
             }
           }
         }
@@ -4045,8 +4673,174 @@ async function processAndRewriteHtml(rawHtml, targetUrl, iframeTarget = null) {
     }
   }));
 
+  const targetOrigin = (() => { try { return new URL(targetUrl).origin; } catch (_) { return ""; } })();
+  const targetHost = (() => { try { return new URL(targetUrl).hostname.toLowerCase(); } catch (_) { return ""; } })();
+  const initialCookieEntries = [];
+  if (window.__proxyCookies && targetHost) {
+    const mergedCookies = new Map();
+    window.__proxyCookies.forEach((cookies, domain) => {
+      const cleanDomain = String(domain || "").toLowerCase().replace(/^\./, "");
+      if (!cleanDomain || targetHost === cleanDomain || targetHost.endsWith("." + cleanDomain)) {
+        cookies.forEach((v, k) => mergedCookies.set(k, v));
+      }
+    });
+    mergedCookies.forEach((v, k) => initialCookieEntries.push([k, v]));
+  }
+  const envShim = `(function() {
+    const __targetOrigin = ${JSON.stringify(targetOrigin)};
+    const __targetHost = ${JSON.stringify(targetHost)};
+    const __cookieMap = new Map(${JSON.stringify(initialCookieEntries)});
+    try {
+      if (__targetOrigin) {
+        Object.defineProperty(window, 'origin', {
+          get: () => __targetOrigin,
+          configurable: true
+        });
+      }
+    } catch (e) {}
+    try {
+      Object.defineProperty(window, 'frameElement', {
+        get: () => null,
+        configurable: true
+      });
+    } catch (e) {}
+    try {
+      Object.defineProperty(document, 'referrer', {
+        get: () => '',
+        configurable: true
+      });
+    } catch (e) {}
+    try {
+      const __boundCache = new WeakMap();
+      const __getBound = (target, fn) => {
+        let m = __boundCache.get(target);
+        if (!m) { m = new WeakMap(); __boundCache.set(target, m); }
+        let b = m.get(fn);
+        if (!b) { b = fn.bind(target); m.set(fn, b); }
+        return b;
+      };
+      const __makeProxy = (realTarget, overrides) => new Proxy({}, {
+        get(_, prop) {
+          if (Object.prototype.hasOwnProperty.call(overrides, prop)) return overrides[prop]();
+          const val = Reflect.get(realTarget, prop, realTarget);
+          if (typeof val === 'function' && val.prototype === undefined) {
+            return __getBound(realTarget, val);
+          }
+          return val;
+        },
+        set(_, prop, value) {
+          if (prop === 'location' && window.__proxyLocation) {
+            window.__proxyLocation.href = value;
+            return true;
+          }
+          return Reflect.set(realTarget, prop, value, realTarget);
+        },
+        has(_, prop) {
+          return Object.prototype.hasOwnProperty.call(overrides, prop) || Reflect.has(realTarget, prop);
+        },
+        deleteProperty(_, prop) {
+          return Reflect.deleteProperty(realTarget, prop);
+        },
+        ownKeys() {
+          return Reflect.ownKeys(realTarget);
+        }
+      });
+      const __winOverrides = {
+        location: () => window.__proxyLocation || window.location,
+        top: () => __winProxy,
+        parent: () => __winProxy,
+        window: () => __winProxy,
+        self: () => __winProxy,
+        globalThis: () => __winProxy,
+        origin: () => __targetOrigin || window.origin,
+        frameElement: () => null
+      };
+      const __winProxy = __makeProxy(window, __winOverrides);
+      const __docProxy = __makeProxy(document, {
+        location: () => window.__proxyLocation || document.location,
+        domain: () => (window.__proxyLocation ? window.__proxyLocation.hostname : __targetHost),
+        URL: () => (window.__proxyLocation ? window.__proxyLocation.href : document.URL),
+        documentURI: () => (window.__proxyLocation ? window.__proxyLocation.href : document.documentURI),
+        baseURI: () => document.baseURI,
+        referrer: () => '',
+        defaultView: () => __winProxy
+      });
+      window.__proxyObj = function(obj) {
+        try {
+          if (obj === window || obj === self || obj === globalThis || obj === window.top || obj === window.parent) return __winProxy;
+          if (obj === document) return __docProxy;
+          if (obj === window.location || obj === document.location) return window.__proxyLocation || obj;
+        } catch (_) {
+          return __winProxy;
+        }
+        return obj;
+      };
+    } catch (e) {}
+    try {
+      const __origEval = window.eval;
+      window.eval = function(code) {
+        if (typeof code === 'string' && typeof window.__proxyRewriteEval === 'function') {
+          code = window.__proxyRewriteEval(code);
+        }
+        return __origEval(code);
+      };
+    } catch (e) {}
+    try {
+      const __origFunction = window.Function;
+      function ProxiedFunction() {
+        const args = Array.from(arguments);
+        if (args.length > 0 && typeof window.__proxyRewriteEval === 'function') {
+          const bodyIdx = args.length - 1;
+          args[bodyIdx] = window.__proxyRewriteEval(String(args[bodyIdx] || ''));
+        }
+        return __origFunction.apply(this, args);
+      }
+      ProxiedFunction.prototype = __origFunction.prototype;
+      Object.setPrototypeOf(ProxiedFunction, __origFunction);
+      try {
+        Object.defineProperty(__origFunction.prototype, 'constructor', {
+          value: ProxiedFunction,
+          writable: true,
+          configurable: true
+        });
+      } catch (_) {}
+      window.Function = ProxiedFunction;
+    } catch (e) {}
+    try {
+      Object.defineProperty(document, 'cookie', {
+        get: () => Array.from(__cookieMap.entries()).map(([k, v]) => k + '=' + v).join('; '),
+        set: (val) => {
+          const raw = String(val || '');
+          const parts = raw.split(';');
+          const eq = parts[0].indexOf('=');
+          if (eq <= 0) return;
+          const name = parts[0].slice(0, eq).trim();
+          const value = parts[0].slice(eq + 1).trim();
+          let expired = false;
+          for (let i = 1; i < parts.length; i++) {
+            const attr = parts[i].trim();
+            const aEq = attr.indexOf('=');
+            const aName = (aEq === -1 ? attr : attr.slice(0, aEq)).trim().toLowerCase();
+            const aVal = aEq === -1 ? '' : attr.slice(aEq + 1).trim();
+            if (aName === 'max-age' && Number(aVal) <= 0) expired = true;
+            else if (aName === 'expires' && aVal) {
+              const ts = Date.parse(aVal);
+              if (!Number.isNaN(ts) && ts <= Date.now()) expired = true;
+            }
+          }
+          if (expired) __cookieMap.delete(name);
+          else __cookieMap.set(name, value);
+          try {
+            window.parent.postMessage({ type: 'PROXY_COOKIE_SET', host: __targetHost, cookie: raw }, '*');
+          } catch (_) {}
+        },
+        configurable: true
+      });
+    } catch (e) {}
+  })();\n`;
+
   const scriptTag = doc.createElement("script");
-  scriptTag.textContent = buildClientShim(targetUrl);
+  scriptTag.textContent = envShim + buildClientShim(targetUrl);
   if (doc.head) doc.head.insertBefore(scriptTag, doc.head.firstChild);
   else if (doc.documentElement) doc.documentElement.insertBefore(scriptTag, doc.documentElement.firstChild);
 
@@ -4059,7 +4853,7 @@ async function processAndRewriteHtml(rawHtml, targetUrl, iframeTarget = null) {
     iframeTarget.src = blobUrl;
   }
 
-  await inlineSubresourcesSequentially(doc, targetUrl, iframeTarget);
+  await inlineSubresources(doc, targetUrl, iframeTarget);
 
   return "<!DOCTYPE html>\n" + doc.documentElement.outerHTML;
 }
@@ -4332,16 +5126,59 @@ window.addEventListener("message", (e) => {
   if (e.data.type === "PROXY_CONSOLE_LOG" && e.data.text) logProxyConsole(`[${e.data.level || 'LOG'}] ${e.data.text}`);
   if (e.data.type === "PROXY_CONSOLE_ERROR" && e.data.text) logProxyConsole(`[ERROR] ${e.data.text}`);
 
+  if (e.data.type === "PROXY_COOKIE_SET" && e.data.cookie) {
+    window.__proxyCookies = window.__proxyCookies || new Map();
+    const fallbackHost = String(e.data.host || "").toLowerCase();
+    const segments = String(e.data.cookie).split(";");
+    const eq = segments[0].indexOf("=");
+    if (eq > 0) {
+      const cName = segments[0].slice(0, eq).trim();
+      const cVal = segments[0].slice(eq + 1).trim();
+      let cDomain = fallbackHost;
+      let expired = false;
+      for (let idx = 1; idx < segments.length; idx++) {
+        const attr = segments[idx].trim();
+        const attrEq = attr.indexOf("=");
+        const attrName = (attrEq === -1 ? attr : attr.slice(0, attrEq)).trim().toLowerCase();
+        const attrVal = attrEq === -1 ? "" : attr.slice(attrEq + 1).trim();
+        if (attrName === "domain" && attrVal) {
+          cDomain = attrVal.replace(/^\./, "").toLowerCase();
+        } else if (attrName === "max-age" && Number(attrVal) <= 0) {
+          expired = true;
+        } else if (attrName === "expires" && attrVal) {
+          const ts = Date.parse(attrVal);
+          if (!Number.isNaN(ts) && ts <= Date.now()) expired = true;
+        }
+      }
+      if (cDomain) {
+        if (expired) {
+          if (window.__proxyCookies.has(cDomain)) window.__proxyCookies.get(cDomain).delete(cName);
+          if (fallbackHost && window.__proxyCookies.has(fallbackHost)) window.__proxyCookies.get(fallbackHost).delete(cName);
+        } else {
+          if (!window.__proxyCookies.has(cDomain)) window.__proxyCookies.set(cDomain, new Map());
+          window.__proxyCookies.get(cDomain).set(cName, cVal);
+        }
+      }
+    }
+  }
+
   if (e.data.type === "PROXY_FETCH_REQUEST" && e.data.url && typeof libcurl !== "undefined") {
     const { id, url, init } = e.data;
     const source = e.source;
     libcurl.fetch(url, init || {}).then(async (res) => {
       const buf = await res.arrayBuffer();
       const headers = [];
-      if (res.headers && res.headers.forEach) {
-        res.headers.forEach((v, k) => headers.push([k, v]));
+      if (Array.isArray(res.raw_headers)) {
+        res.raw_headers.forEach(([k, v]) => {
+          if (k && String(k).toLowerCase() !== "set-cookie" && !String(k).startsWith(":")) headers.push([k, v]);
+        });
+      } else if (res.headers && res.headers.forEach) {
+        res.headers.forEach((v, k) => {
+          if (k && String(k).toLowerCase() !== "set-cookie" && !String(k).startsWith(":")) headers.push([k, v]);
+        });
       }
       if (source && source.postMessage) {
+        const transfer = buf instanceof ArrayBuffer ? [buf] : [];
         source.postMessage({
           type: "PROXY_FETCH_RESPONSE",
           id,
@@ -4351,7 +5188,7 @@ window.addEventListener("message", (e) => {
           url: res.url || url,
           headers,
           body: buf
-        }, "*", [buf]);
+        }, "*", transfer);
       }
     }).catch(err => {
       if (source && source.postMessage) {
