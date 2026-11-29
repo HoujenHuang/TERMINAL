@@ -634,6 +634,10 @@ canvas {
   height: 170px !important;
 }
 
+#chartdiv {
+  filter: url(#chart-theme);
+}
+
 .admin-graph-mode .client-graph {
   display: none !important;
 }
