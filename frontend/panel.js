@@ -293,7 +293,7 @@ function resizeHiDpiCanvas(canvas) {
  const targetPixelWidth = Math.round(displayWidth * dpr);
  const targetPixelHeight = Math.round(displayHeight * dpr);
 
- const ctx = canvas.getContext("2d");
+ const ctx = isWideGamutP3Chromium() ? canvas.getContext("2d", { colorSpace: "display-p3" }) : canvas.getContext("2d");
  if (Math.abs(canvas.width - targetPixelWidth) > 2 || Math.abs(canvas.height - targetPixelHeight) > 2) {
    canvas.width = targetPixelWidth;
    canvas.height = targetPixelHeight;
@@ -303,6 +303,14 @@ function resizeHiDpiCanvas(canvas) {
 }
 
 function parseRgbComponents(colorStr) {
+ const p3 = colorStr.match(/color\(\s*display-p3\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)/i);
+ if (p3) {
+   return [
+     Math.round(parseFloat(p3[1]) * 255),
+     Math.round(parseFloat(p3[2]) * 255),
+     Math.round(parseFloat(p3[3]) * 255)
+   ];
+ }
  const m = colorStr.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/i);
  if (m) return [parseInt(m[1]), parseInt(m[2]), parseInt(m[3])];
  if (colorStr.startsWith("#")) {
@@ -358,7 +366,7 @@ function renderChart(key, now) {
  ctx.clearRect(0, 0, width, height);
 
  ctx.lineWidth = 1;
- ctx.strokeStyle = `rgba(${tr}, ${tg}, ${tb}, 0.12)`;
+ ctx.strokeStyle = formatThemeColor(themeColor, tr, tg, tb, 0.12);
  ctx.setLineDash([]);
 
  ctx.beginPath();
@@ -446,13 +454,13 @@ function renderChart(key, now) {
      ctx.closePath();
 
      const gradient = ctx.createLinearGradient(0, chart.inverted ? padTop : padTop + plotHeight, 0, chart.inverted ? padTop + plotHeight : padTop);
-     gradient.addColorStop(0, `rgba(${tr}, ${tg}, ${tb}, 0.28)`);
-     gradient.addColorStop(1, `rgba(${tr}, ${tg}, ${tb}, 0.0)`);
+     gradient.addColorStop(0, formatThemeColor(themeColor, tr, tg, tb, 0.28));
+     gradient.addColorStop(1, formatThemeColor(themeColor, tr, tg, tb, 0.0));
      ctx.fillStyle = gradient;
      ctx.fill();
 
      buildSmoothPath();
-     ctx.strokeStyle = `rgba(${tr}, ${tg}, ${tb}, 0.95)`;
+     ctx.strokeStyle = formatThemeColor(themeColor, tr, tg, tb, 0.95);
      ctx.lineWidth = 1.6;
      ctx.setLineDash([]);
      ctx.stroke();
@@ -507,7 +515,7 @@ function renderCombinedSpeedChart(now) {
   ctx.clearRect(0, 0, width, height);
 
   ctx.lineWidth = 1;
-  ctx.strokeStyle = `rgba(${tr}, ${tg}, ${tb}, 0.12)`;
+  ctx.strokeStyle = formatThemeColor(themeColor, tr, tg, tb, 0.12);
   ctx.setLineDash([]);
   ctx.beginPath();
   ctx.moveTo(padLeft, padTop); ctx.lineTo(padLeft + plotWidth, padTop);
@@ -588,13 +596,13 @@ function renderCombinedSpeedChart(now) {
       ctx.lineTo(points[0].x, midY);
       ctx.closePath();
       const grad = ctx.createLinearGradient(0, isDownlink ? padTop : midY, 0, isDownlink ? midY : padTop + plotHeight);
-      grad.addColorStop(isDownlink ? 0 : 1, `rgba(${tr}, ${tg}, ${tb}, 0.22)`);
-      grad.addColorStop(isDownlink ? 1 : 0, `rgba(${tr}, ${tg}, ${tb}, 0.0)`);
+      grad.addColorStop(isDownlink ? 0 : 1, formatThemeColor(themeColor, tr, tg, tb, 0.22));
+      grad.addColorStop(isDownlink ? 1 : 0, formatThemeColor(themeColor, tr, tg, tb, 0.0));
       ctx.fillStyle = grad;
       ctx.fill();
 
       buildSmoothPath();
-      ctx.strokeStyle = `rgba(${tr}, ${tg}, ${tb}, 0.95)`;
+      ctx.strokeStyle = formatThemeColor(themeColor, tr, tg, tb, 0.95);
       ctx.lineWidth = 1.6;
       ctx.setLineDash([]);
       ctx.stroke();
@@ -658,7 +666,7 @@ function renderAdminCombinedSpeedChart(now) {
   ctx.clearRect(0, 0, width, height);
 
   ctx.lineWidth = 1;
-  ctx.strokeStyle = `rgba(${tr}, ${tg}, ${tb}, 0.12)`;
+  ctx.strokeStyle = formatThemeColor(themeColor, tr, tg, tb, 0.12);
   ctx.setLineDash([]);
   ctx.beginPath();
   ctx.moveTo(padLeft, padTop); ctx.lineTo(padLeft + plotWidth, padTop);
@@ -745,14 +753,14 @@ function renderAdminCombinedSpeedChart(now) {
         ctx.lineTo(points[0].x, midY);
         ctx.closePath();
         const grad = ctx.createLinearGradient(0, isDownlink ? padTop : midY, 0, isDownlink ? midY : padTop + plotHeight);
-        grad.addColorStop(isDownlink ? 0 : 1, `rgba(${tr}, ${tg}, ${tb}, 0.16)`);
-        grad.addColorStop(isDownlink ? 1 : 0, `rgba(${tr}, ${tg}, ${tb}, 0.0)`);
+        grad.addColorStop(isDownlink ? 0 : 1, formatThemeColor(themeColor, tr, tg, tb, 0.16));
+        grad.addColorStop(isDownlink ? 1 : 0, formatThemeColor(themeColor, tr, tg, tb, 0.0));
         ctx.fillStyle = grad;
         ctx.fill();
       }
 
       buildSmoothPath();
-      ctx.strokeStyle = `rgba(${tr}, ${tg}, ${tb}, ${isDashed ? 0.75 : 0.95})`;
+      ctx.strokeStyle = formatThemeColor(themeColor, tr, tg, tb, isDashed ? 0.75 : 0.95);
       ctx.lineWidth = isDashed ? 1.2 : 1.6;
       ctx.setLineDash(isDashed ? [4, 3] : []);
       ctx.stroke();
@@ -1310,6 +1318,43 @@ async function fetchIPData() {
 }
 
 // World view
+function isWideGamutP3Chromium() {
+ const isChromium = Boolean(window.chrome) || /Chrome|Chromium|Edg|OPR/i.test(navigator.userAgent);
+ return isChromium && window.matchMedia("(color-gamut: p3)").matches && CSS.supports("color", "color(display-p3 0 0 0)");
+}
+
+function formatThemeColor(themeColor, r, g, b, alpha) {
+ if (/^color\(\s*display-p3/i.test(themeColor)) {
+   return `color(display-p3 ${(r / 255).toFixed(4)} ${(g / 255).toFixed(4)} ${(b / 255).toFixed(4)} / ${alpha})`;
+ }
+ return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+}
+
+let isSyncingTheme = false;
+
+function syncWideGamutTheme() {
+ if (isSyncingTheme || !isWideGamutP3Chromium()) return;
+ const inlineTheme = document.documentElement.style.getPropertyValue("--theme").trim();
+ const rawTheme = inlineTheme || getComputedStyle(document.documentElement).getPropertyValue("--theme").trim();
+ if (!rawTheme || /^color\(\s*display-p3/i.test(rawTheme)) return;
+
+ const [r, g, b] = parseRgbComponents(rawTheme);
+ const p3Value = `color(display-p3 ${(r / 255).toFixed(4)} ${(g / 255).toFixed(4)} ${(b / 255).toFixed(4)})`;
+
+ isSyncingTheme = true;
+ document.documentElement.style.setProperty("--theme", p3Value);
+ isSyncingTheme = false;
+}
+
+const themeObserver = new MutationObserver(() => {
+ syncWideGamutTheme();
+});
+themeObserver.observe(document.documentElement, {
+ attributes: true,
+ attributeFilter: ["style"]
+});
+syncWideGamutTheme();
+
 async function initMap() {
  if (root) return;
 
@@ -1317,7 +1362,6 @@ async function initMap() {
  if (!data) return;
 
  root = am5.Root.new("chartdiv");
- root._logo.dispose();
  root.setThemes([am5themes_Animated.new(root)]);
 
  chart = root.container.children.push(am5map.MapChart.new(root, {
@@ -1402,20 +1446,37 @@ async function initMap() {
 }
 
 function refreshColors() {
- if (!root) return;
  const style = getComputedStyle(document.documentElement);
- const themeColor = am5.color(style.getPropertyValue("--theme").trim() || "#00FF00");
+ const themeStr = style.getPropertyValue("--theme").trim() || "rgb(51, 255, 51)";
+ const [r, g, b] = parseRgbComponents(themeStr);
+ const rt = r / 255;
+ const gt = g / 255;
+ const bt = b / 255;
+
+ const matrixEl = document.getElementById("chartThemeMatrix");
+ if (matrixEl) {
+   matrixEl.setAttribute(
+     "values",
+     `${rt * 0.2126} ${rt * 0.7152} ${rt * 0.0722} 0 0  ` +
+     `${gt * 0.2126} ${gt * 0.7152} ${gt * 0.0722} 0 0  ` +
+     `${bt * 0.2126} ${bt * 0.7152} ${bt * 0.0722} 0 0  ` +
+     `0 0 0 1 0`
+   );
+ }
+
+ if (!root) return;
+ const baseWhite = am5.color(0xffffff);
 
  if (graticuleTemplate) graticuleTemplate.setAll({
-   stroke: themeColor,
+   stroke: baseWhite,
    strokeOpacity: 0.25
  });
  if (polygonTemplate) polygonTemplate.setAll({
-   stroke: themeColor,
+   stroke: baseWhite,
    strokeWidth: 1,
    fillOpacity: 0
  });
- if (circleTemplate) circleTemplate.set("fill", themeColor);
+ if (circleTemplate) circleTemplate.set("fill", baseWhite);
 }
 
 setInterval(() => {
