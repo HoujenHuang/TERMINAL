@@ -1485,7 +1485,7 @@ const COMMAND_HELP = {
     Heresy is a broad term to describe anything that harms the three fronts: the mind, the machine, and the merit. Because it is so broad, it is divided into classes called 'Gradus'.<br><br>
 
     Class I - Orthodoxus _____________ Orthodox: Pure, clean content. Safe<br>
-    Class II - Haeresis Ferenda ______ Tolerable Heresy: Mature or sensitive topic with valid context. Safe<br>
+    Class II - Haeresis Tolerabilis __ Tolerable Heresy: Mature or sensitive topic with valid context. Safe<br>
     Class III - Haeresis Proxima _____ Heresy Proxima: Suggestive, corruptive, or heretic-linked content. Purged<br>
     Class IV - Haeresis Veritas ______ True Heresy: Explicit or dangerous. Purged<br>
     Class Ω - Haeresis Existentialis _ Existential Heresy: Malware, illegal material, or severe security compromise. Purged<br><br>
@@ -1498,19 +1498,25 @@ const COMMAND_HELP = {
     Ordo γ - Argenteus _______________ Threat to the merit of man: security, financial, or personal information breaches<br><br>
 
     <b>DECRETUM</b><br>
-    Decretum determines the exact form of the threat<br><br>
+    Decretum determines the exact form of the threat.<br><br>
 
-    Libertas per Scientiam ___________ Education about heresy<br>
-    Beati Mundo Corde ________________ Objective criticism about heresy<br>
-    Memento Mori _____________________ Edgy comedy or satire<br><br>
+    Class II<br>
+      Libertas per Scientiam _________ Education about heresy<br>
+      Beati Mundo Corde ______________ Objective criticism about heresy<br>
+      Memento Mori ___________________ Edgy comedy or satire<br><br><br>
+
+    Class III<br>
+      Haeresis Putredo _______________ Low-quality, mass-produced, or AI-generated<br><br>
 
     If heresy can be traced to a singular person or group of people, they are considered 'heretics'.<br><br>
 
-    Haereticus Primus ________________ Primary source channels<br>
-    Haereticus Pestis ________________ Channels that willingly spread heresy<br>
-    Haereticus Templum _______________ Channels or topics that have the potential to seed heresy<br><br>
+    Haereticus Primus _______________ Primary source channels<br>
+    Haereticus Pestis _______________ Channels that willingly spread heresy<br>
+    Haereticus Templum ______________ Channels or topics that have the potential to seed heresy<br><br>
 
-    If a channel is found guilty of directly contributing to heresy, they are condemned to the Edict of Obliteration, where all videos created by or mentioning them will be expunged and their names censored.
+    If a channel is found guilty of directly contributing to heresy, they are marked under the Edict of Obliteration, where all videos created by or mentioning them will be expunged and their names censored.<br><br>
+
+    If Tsarevich ever fails in its duty, the Martyrium Protocol will be executed, where all videos will be condemned to a comprehensive purge, meaning nothing will be viewable. Simply rerunning the scan should eleviate the error.
   `,
   proxy: `
     <b>WHY THIS PROXY BEATS TRADITIONAL PROXIES</b><br>
@@ -2093,7 +2099,7 @@ DECRETUM (Type of threat, for Gradus 2 and above):
     1: Haereticus Primus - Adult animators or creators
     2: Haereticus Pestis - Willingly spread content from heretics (e.g. memes, reuploads, compilations, reactions about heretics)
     3: Haereticus Templum - Able to seed heresy (e.g. suggestive games, topics)
-    4: Haeresis Putredo - Low-quality, repetitive, or AI-generated (e.g. brainrot)
+    4: Haeresis Putredo - Low-quality, mass-produced, or AI-generated (e.g. brainrot)
     5: Haeresis Proxima - Any other that do not fit the categories above
 
 Return "1" for Decretum if Gradus is not listed.
