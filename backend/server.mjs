@@ -743,7 +743,7 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (pathname === "/api/gemini" && req.method === "POST") {
-    if (!checkRateLimit("gemini", clientIp, 20, 60 * 1000)) {
+    if (!checkRateLimit("gemini", clientIp, 30, 60 * 1000)) {
       return sendJSON(res, 429, { error: "Rate limit exceeded" });
     }
     try {
@@ -751,18 +751,19 @@ const server = http.createServer(async (req, res) => {
         return sendJSON(res, 500, { error: "GEMINI_KEY not configured on server" });
       }
       const body = await parseBody(req, 512 * 1024);
-      const models = ["gemini-flash-lite-latest", "gemini-3.1-flash-lite", "gemini-3.8-flash"];
+      const models = ["gemini-flash-lite-latest", "gemini-3.1-flash-lite", "gemini-3.5-flash", "gemini-3.8-flash"];
       let lastStatus = 502;
       let lastData = { error: "Upstream Gemini request failed" };
 
-      for (const model of models) {
+      for (let i = 0; i < models.length; i++) {
+        const model = models[i];
         const geminiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${process.env.GEMINI_KEY}`;
         try {
           const response = await fetch(geminiUrl, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify(body),
-            signal: AbortSignal.timeout(7000)
+            signal: AbortSignal.timeout(6500)
           });
           const rawText = await response.text();
           let data;
@@ -776,17 +777,26 @@ const server = http.createServer(async (req, res) => {
           if (response.ok) {
             return sendJSON(res, response.status, data);
           }
-          if (![429, 500, 502, 503, 504].includes(response.status)) {
+          if (![404, 429, 500, 502, 503, 504].includes(response.status)) {
             return sendJSON(res, response.status, data);
           }
         } catch (modelErr) {
           lastStatus = 504;
           lastData = { error: "Gemini request timed out or failed", details: modelErr.message };
         }
+        if (i < models.length - 1) {
+          await new Promise(r => setTimeout(r, 300 + Math.floor(Math.random() * 300)));
+        }
       }
       return sendJSON(res, lastStatus, lastData);
     } catch (err) {
-      console.error("[gemini-gateway] Execution error:", err.message);
+      if (err.message === "Payload too large") {
+        return sendJSON(res, 413, { error: "Payload too large" });
+      }
+      if (err.message && err.message.startsWith("Invalid JSON")) {
+        return sendJSON(res, 400, { error: err.message });
+      }
+      console.error("[Gemini] Execution error:", err.message);
       return sendJSON(res, 504, { error: "Gemini request timed out or failed", details: err.message });
     }
   }
