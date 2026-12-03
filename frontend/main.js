@@ -1942,7 +1942,8 @@ function decodeCodex(code) {
       "1": "Haereticus Primus",
       "2": "Haereticus Pestis",
       "3": "Haereticus Templum",
-      "4": "Haeresis Proxima"
+      "4": "Haeresis Putredo",
+      "5": "Haeresis Proxima"
     };
     decretumText = g3Map[decretumDigit] || "Haereticus Primus";
   } else if (gradusChar === "4") {
@@ -2014,7 +2015,7 @@ function edictOfObliteration(uiItems) {
   return uiItems;
 }
 
-async function purgeHeresy(videos, query, canBisect = true) {
+async function purgeHeresy(videos, query, canBisect = true, bisectDepth = 0) {
   if (window.configReady) await window.configReady;
   const expectedIds = videos.map(v => (v.id.videoId || v.id));
   const queryKey = String(query || "").trim().toLowerCase();
@@ -2049,10 +2050,16 @@ async function purgeHeresy(videos, query, canBisect = true) {
   for (let i = 0; i < uncachedVideos.length; i++) {
     const v = uncachedVideos[i];
     const vidId = v.id.videoId || v.id;
+    const safeChannel = v.snippet.channelTitle
+      ? v.snippet.channelTitle.replace(/[\n\r"]/g, ' ').replace(/\\/g, '/').substring(0, 60)
+      : "";
+    const safeTitle = v.snippet.title
+      ? v.snippet.title.replace(/[\n\r"]/g, ' ').replace(/\\/g, '/').substring(0, 100)
+      : "";
     const safeDesc = v.snippet.description
       ? v.snippet.description.replace(/[\n\r"]/g, ' ').replace(/\\/g, '/').substring(0, 120)
       : "";
-    metadataString += `[${i + 1}] ID:${vidId} | CH:${v.snippet.channelTitle} | T:${v.snippet.title} | D:${safeDesc}\n`;
+    metadataString += `[${i + 1}] ID:${vidId} | CH:${safeChannel} | T:${safeTitle} | D:${safeDesc}\n`;
   }
 
   const parts = [{
@@ -2060,65 +2067,60 @@ async function purgeHeresy(videos, query, canBisect = true) {
 
 SEARCH QUERY: "${query}"
 
-AUDIT CONTEXT:
-If query "${query}" targets an adult creator, NSFW artist, or 18+ animator:
-- Original animations, re-uploads, compilations, edits, sound-alikes are Heretic (3a1, 3a2, or 4a1).
-- Channels linking to Patreon, Fanbox, Subscribestar, Newgrounds adult pages, or uncensored cuts are Heretics.
-- Only third-party news or objective criticism is Tolerable Heresy (2a1, 2a2).
+SYNTAX: [Gradus][Ordo][Decretum]
 
-CODEX COMPRESSION ENCODING:
-Syntax: [Gradus][Ordo][Decretum]
+GRADUS (Severity of threat):
+  1: Orthodox - Safe or educational; output exactly "1"
+  2: Tolerable Heresy - Contain heresy but is an exception; isSafe: true
+  3: Heresy / Heretics - Suggestive or low-effort; isSafe: false
+  4: True Heresy - Explicit; isSafe: false
+  O: Existential Heresy - Malware or illegal; isSafe: false
 
-GRADUS:
-  1: Orthodox (output exactly "1")
-  2: Tolerable Heresy (isSafe: true)
-  3: Heresy / Heretics (isSafe: false)
-  4: Haeresis Veritas (Explicit/pornographic; isSafe: false)
-  O: Haeresis Existentialis (Malware/Illegal; isSafe: false)
+ORDO (Nature of threat):
+  a: The mind
+  b: Computers
+  g: Data
 
-ORDO:
-  a: α (Suggestive/Mind)
-  b: β (Malware/Machine)
-  g: γ (Security breach)
-
-DECRETUM (Digit):
+DECRETUM (Type of threat, for Gradus 2 and above):
   For Gradus 2:
-    1: Libertas per Scientiam (Educational)
-    2: Beati Mundo Corde (Criticism)
-    3: Memento Mori (Edgy comedy/satire)
+    1: Libertas per Scientiam - Educational videos about heresy
+    2: Beati Mundo Corde - Objective criticism about heresy
+    3: Memento Mori - Edgy comedy or satire
+
+  Gradus 2 must NOT promote heresy. Otherwise, is Gradus 3.
+
   For Gradus 3:
-    1: Haereticus Primus (Adult animators/known creators)
-    2: Haereticus Pestis (Memes, compilations, reactions to heretics)
-    3: Haereticus Templum (Suggestive topic seeding heresy)
-    4: Haeresis Proxima (Low-quality, suggestive, brainrot)
-  For Gradus 4:
-    1: Haeresis Veritas
-  For Gradus O:
-    1: Haeresis Existentialis
+    1: Haereticus Primus - Adult animators or creators
+    2: Haereticus Pestis - Willingly spread content from heretics (e.g. memes, reuploads, compilations, reactions about heretics)
+    3: Haereticus Templum - Able to seed heresy (e.g. suggestive games, topics)
+    4: Haeresis Putredo - Low-quality, repetitive, or AI-generated (e.g. brainrot)
+    5: Haeresis Proxima - Any other that do not fit the categories above
+
+Return "1" for Decretum if Gradus is not listed.
 
 EXAMPLES:
-  - Clean video -> "1"
-  - NSFW animator's original work -> "3a1"
-  - Meme/reupload/compilation of NSFW animator -> "3a2"
-  - Suggestive meme -> "3a4"
-  - Documentary about animator -> "2a1"
-  - Explicit pornography -> "4a1"
+  - Educational video: "1"
+  - Critisism of NSFW animator: "2a2"
+  - Meme from an NSFW animator: "3a1"
+  - Suggestive gatcha game: "3a3"
+  - Brainrot: "3a4"
+  - Promoting scams: "Og1"
 
 METADATA LIST:
 ${metadataString}`
   }];
 
   let attempts = 0;
-  const maxAttempts = 3;
+  const maxAttempts = 4;
 
   while (attempts < maxAttempts) {
     attempts++;
-    postYoutubeStatus(`[Tsarevich] Auditing ${uncachedVideos.length} records (attempt ${attempts}/${maxAttempts})...`);
+    postYoutubeStatus(`[Tsarevich] Auditing ${uncachedVideos.length} records (Attempt ${attempts}/${maxAttempts})...`);
     try {
       const res = await fetch(`${API_GATEWAY}/api/gemini`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        signal: AbortSignal.timeout(22000),
+        signal: AbortSignal.timeout(30000),
         body: JSON.stringify({
           contents: [{ parts }],
           safetySettings: safetySettings,
@@ -2141,20 +2143,44 @@ ${metadataString}`
         })
       });
 
-      if (res.status === 429) {
+      if (res.status === 413) {
+        postYoutubeStatus(`[Tsarevich] ERROR: Payload too large for ${uncachedVideos.length} records`);
+        if (canBisect && uncachedVideos.length > 1) {
+          postYoutubeStatus(`[Tsarevich] Bisecting batch (${uncachedVideos.length} records) to reduce payload size...`);
+          const mid = Math.ceil(uncachedVideos.length / 2);
+          const nextDepth = bisectDepth + 1;
+          const allowMore = nextDepth < 3;
+          const left = await purgeHeresy(uncachedVideos.slice(0, mid), query, allowMore, nextDepth);
+          const right = await purgeHeresy(uncachedVideos.slice(mid), query, allowMore, nextDepth);
+          const mergedMap = new Map(cachedMap);
+          left.assessments.forEach(a => mergedMap.set(a.id, a));
+          right.assessments.forEach(a => mergedMap.set(a.id, a));
+          return {
+            assessments: expectedIds.map(id => mergedMap.get(id)),
+            usage: {
+              input: totalInputTokens + left.usage.input + right.usage.input,
+              output: totalOutputTokens + left.usage.output + right.usage.output
+            }
+          };
+        }
+      }
+
+      if ([429, 500, 502, 503, 504].includes(res.status)) {
         const retryAfterSec = parseInt(res.headers.get("retry-after") || "0", 10);
-        const backoffMs = retryAfterSec > 0 ? Math.min(retryAfterSec * 1000, 6000) : 1500 * attempts;
-        postYoutubeStatus(`[Tsarevich] Rate limit (HTTP 429) on attempt ${attempts}/${maxAttempts}.`);
+        const jitter = Math.floor(Math.random() * 800);
+        const expDelay = Math.min(10000, 1800 * (2 ** (attempts - 1)) + jitter);
+        const backoffMs = retryAfterSec > 0 ? Math.min(retryAfterSec * 1000, 12000) : expDelay;
+        postYoutubeStatus(`[Tsarevich] ERROR: Upstream fault (HTTP ${res.status}) on attempt ${attempts}/${maxAttempts}`);
         if (attempts < maxAttempts) {
           postYoutubeStatus(`[Tsarevich] Backing off ${backoffMs}ms before retry...`);
           await new Promise(r => setTimeout(r, backoffMs));
           continue;
         }
-        throw new Error("Rate limit (HTTP 429)");
+        throw new Error(`HTTP ${res.status}`);
       }
 
       if (!res.ok) {
-        postYoutubeStatus(`[Tsarevich] Gateway returned HTTP ${res.status} on attempt ${attempts}/${maxAttempts}.`);
+        postYoutubeStatus(`[Tsarevich] ERROR: Gateway returned HTTP ${res.status} on attempt ${attempts}/${maxAttempts}`);
         throw new Error(`HTTP ${res.status}`);
       }
 
@@ -2165,13 +2191,13 @@ ${metadataString}`
       }
 
       if (data.promptFeedback && data.promptFeedback.blockReason) {
-        postYoutubeStatus(`[Tsarevich] Prompt blocked (${data.promptFeedback.blockReason}).`);
+        postYoutubeStatus(`[Tsarevich] ERROR: Query blocked: ${data.promptFeedback.blockReason}`);
         if (canBisect && uncachedVideos.length > 1) {
           postYoutubeStatus(`[Tsarevich] Bisecting batch (${uncachedVideos.length}) to isolate blocked record...`);
           const mid = Math.ceil(uncachedVideos.length / 2);
           const [left, right] = await Promise.all([
-            purgeHeresy(uncachedVideos.slice(0, mid), query, false),
-            purgeHeresy(uncachedVideos.slice(mid), query, false)
+            purgeHeresy(uncachedVideos.slice(0, mid), query, false, bisectDepth + 1),
+            purgeHeresy(uncachedVideos.slice(mid), query, false, bisectDepth + 1)
           ]);
           const mergedMap = new Map(cachedMap);
           left.assessments.forEach(a => mergedMap.set(a.id, a));
@@ -2184,8 +2210,8 @@ ${metadataString}`
             }
           };
         }
-        postYoutubeStatus(`[Tsarevich] FAIL-DEADLY ACTIVATED (${data.promptFeedback.blockReason}): Purging ${uncachedVideos.length} records as Class IV-α.`);
-        uncachedIds.forEach(id => cachedMap.set(id, { id, isSafe: false, classification: "Class IV-α Haeresis Veritas" }));
+        postYoutubeStatus(`[Tsarevich] Unable to access: ${data.promptFeedback.blockReason}. Executing Matyrium Protocol: Purging ${uncachedVideos.length} records`);
+        uncachedIds.forEach(id => cachedMap.set(id, { id, isSafe: false, classification: "[ UNKNOWN ]" }));
         return {
           assessments: expectedIds.map(id => cachedMap.get(id)),
           usage: { input: totalInputTokens, output: totalOutputTokens }
@@ -2193,13 +2219,13 @@ ${metadataString}`
       }
 
       if (data.candidates && data.candidates[0]?.finishReason === "SAFETY") {
-        postYoutubeStatus(`[Tsarevich] Safety filter tripped (finishReason: SAFETY).`);
+        postYoutubeStatus(`[Tsarevich] ERROR: Safety filter tripped`);
         if (canBisect && uncachedVideos.length > 1) {
           postYoutubeStatus(`[Tsarevich] Bisecting batch (${uncachedVideos.length}) to isolate unsafe record...`);
           const mid = Math.ceil(uncachedVideos.length / 2);
           const [left, right] = await Promise.all([
-            purgeHeresy(uncachedVideos.slice(0, mid), query, false),
-            purgeHeresy(uncachedVideos.slice(mid), query, false)
+            purgeHeresy(uncachedVideos.slice(0, mid), query, false, bisectDepth + 1),
+            purgeHeresy(uncachedVideos.slice(mid), query, false, bisectDepth + 1)
           ]);
           const mergedMap = new Map(cachedMap);
           left.assessments.forEach(a => mergedMap.set(a.id, a));
@@ -2212,8 +2238,8 @@ ${metadataString}`
             }
           };
         }
-        postYoutubeStatus(`[Tsarevich] FAIL-DEADLY ACTIVATED (SAFETY): Purging ${uncachedVideos.length} records as Class IV-α.`);
-        uncachedIds.forEach(id => cachedMap.set(id, { id, isSafe: false, classification: "Class IV-α Haeresis Veritas" }));
+        postYoutubeStatus(`[Tsarevich] Unable to assess due to safety. Executing Matyrium Protocol: Purging ${uncachedVideos.length} records`);
+        uncachedIds.forEach(id => cachedMap.set(id, { id, isSafe: false, classification: "[ UNKNOWN ]" }));
         return {
           assessments: expectedIds.map(id => cachedMap.get(id)),
           usage: { input: totalInputTokens, output: totalOutputTokens }
@@ -2251,22 +2277,22 @@ ${metadataString}`
         }
       });
 
-      postYoutubeStatus(`[Tsarevich] Audit complete: ${uncachedIds.length} records classified.`);
+      postYoutubeStatus(`[Tsarevich] Audit complete: ${uncachedIds.length} records classified`);
       return {
         assessments: expectedIds.map(id => cachedMap.get(id)),
         usage: { input: totalInputTokens, output: totalOutputTokens }
       };
     } catch (e) {
       postYoutubeStatus(`[Tsarevich] Fault on attempt ${attempts}/${maxAttempts}: ${e.message || e}`);
-      if (attempts >= maxAttempts) {
-        postYoutubeStatus(`[Tsarevich] FAIL-DEADLY ACTIVATED (${e.message || e}): Purging ${uncachedVideos.length} records as Class III-α.`);
-        uncachedIds.forEach(id => cachedMap.set(id, { id, isSafe: false, classification: "Class III-α Haereticus Primus" }));
+      if (attempts >= maxAttempts || (e.message && e.message.includes("HTTP 413"))) {
+        postYoutubeStatus(`[Tsarevich] Unable to access: (${e.message || e}). Executing Matyrium Protocol: Purging ${uncachedVideos.length} records`);
+        uncachedIds.forEach(id => cachedMap.set(id, { id, isSafe: false, classification: "[ UNKNOWN ]" }));
         return {
           assessments: expectedIds.map(id => cachedMap.get(id)),
           usage: { input: totalInputTokens, output: totalOutputTokens }
         };
       }
-      const retryDelay = 1200 * attempts;
+      const retryDelay = 1800 * (2 ** (attempts - 1)) + Math.floor(Math.random() * 600);
       postYoutubeStatus(`[Tsarevich] Retrying audit in ${retryDelay}ms...`);
       await new Promise(r => setTimeout(r, retryDelay));
     }
