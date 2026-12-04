@@ -1027,6 +1027,90 @@ function clearOutput() {
   if (outputEl) outputEl.innerHTML = "";
 }
 
+function focusActiveTextbox(shouldScroll = false) {
+  const curTab = tabs.find(t => t.id === activeTabId);
+  if (!curTab) return;
+
+  const focusEl = (el) => {
+    if (!el || el.disabled || el.offsetParent === null) return false;
+    el.focus({ preventScroll: !shouldScroll });
+    return true;
+  };
+
+  if (curTab.program === "terminal") {
+    const stdinEl = document.getElementById("stdin");
+    if (focusEl(stdinEl)) {
+      const len = stdinEl.value.length;
+      stdinEl.setSelectionRange(len, len);
+      if (shouldScroll) {
+        document.getElementById("commandInput")?.scrollIntoView({ block: "end" });
+      }
+    }
+    return;
+  }
+
+  if (curTab.program === "games") {
+    focusEl(document.getElementById("fileSearch"));
+    return;
+  }
+
+  if (curTab.program === "youtube") {
+    focusEl(document.getElementById("query"));
+    return;
+  }
+
+  if (curTab.program === "proxy") {
+    focusEl(document.getElementById("url-bar"));
+    return;
+  }
+
+  if (curTab.program === "login") {
+    const emailEl = document.getElementById("email");
+    if (!focusEl(emailEl)) {
+      const stdinEl = document.getElementById("stdin");
+      if (focusEl(stdinEl)) {
+        const len = stdinEl.value.length;
+        stdinEl.setSelectionRange(len, len);
+      }
+    }
+    return;
+  }
+
+  if (curTab.program === "phosphorAdvisory") {
+    const confirmInput = document.getElementById("phosphorConfirmInput");
+    if (focusEl(confirmInput) && shouldScroll) {
+      confirmInput.scrollIntoView({ block: "end" });
+    }
+    return;
+  }
+
+  if (curTab.program === "editor" && typeof cmEditor !== "undefined" && cmEditor) {
+    cmEditor.focus();
+    return;
+  }
+
+  if (curTab.program === "phosphor" && typeof phosphorTerm !== "undefined" && phosphorTerm) {
+    phosphorTerm.focus();
+    return;
+  }
+
+  if (curTab.program === "phosphorSudo" && typeof phosphorSudoTerm !== "undefined" && phosphorSudoTerm) {
+    phosphorSudoTerm.focus();
+  }
+}
+
+const terminalContainerEl = document.getElementById("terminal") || document.querySelector(".terminal-container");
+if (terminalContainerEl) {
+  terminalContainerEl.addEventListener("click", (e) => {
+    const selection = window.getSelection();
+    if (selection && selection.toString().length > 0) return;
+    if (e.target.closest("button, a, input, textarea, select, option, label, .tab-bar, .video-card, .bookmark-item, #bookmark-context-menu, .proxy-console-tab, #proxy-resize-handle, #editor-resize-handle, #proxy-sources, .CodeMirror")) {
+      return;
+    }
+    focusActiveTextbox(false);
+  });
+}
+
 function renderTabs() {
   const tabList = document.getElementById("tabList");
   if (!tabList) return;
@@ -1106,6 +1190,8 @@ function switchTab(id) {
     if (phosphorSudoEl) phosphorSudoEl.style.display = "none";
     if (terminalContent) terminalContent.style.display = "none";
     closeSide();
+    focusActiveTextbox(true);
+    requestAnimationFrame(() => focusActiveTextbox(true));
     return;
   }
 
@@ -1119,6 +1205,8 @@ function switchTab(id) {
     closeSide();
     if (typeof initEditorIfNeeded === "function") initEditorIfNeeded();
     if (typeof setTheme === "function") setTheme();
+    focusActiveTextbox(true);
+    requestAnimationFrame(() => focusActiveTextbox(true));
     return;
   }
 
@@ -1131,6 +1219,7 @@ function switchTab(id) {
     closeSide();
     if (typeof initPhosphorOS === "function") initPhosphorOS();
     if (typeof resumePhosphorOS === "function") resumePhosphorOS();
+    requestAnimationFrame(() => focusActiveTextbox(true));
     return;
   }
 
@@ -1143,6 +1232,7 @@ function switchTab(id) {
     closeSide();
     if (typeof initPhosphorSudo === "function") initPhosphorSudo();
     if (typeof focusPhosphorSudo === "function") focusPhosphorSudo();
+    requestAnimationFrame(() => focusActiveTextbox(true));
     return;
   }
 
@@ -1159,22 +1249,17 @@ function switchTab(id) {
 
   if (targetTab.program === "terminal") {
     if (cmdInput) cmdInput.style.display = "block";
-    document.getElementById("stdin")?.focus();
+    focusActiveTextbox(true);
+    requestAnimationFrame(() => focusActiveTextbox(true));
   } else {
     if (cmdInput) cmdInput.style.display = "none";
     const progEl = document.getElementById(targetTab.program);
     if (progEl) progEl.style.display = "block";
-    if (targetTab.program === "games") document.getElementById("fileSearch")?.focus();
-    if (targetTab.program === "youtube") document.getElementById("query")?.focus();
-    if (targetTab.program === "proxy") document.getElementById("url-bar")?.focus();
     if (targetTab.program === "phosphorAdvisory") {
       if (typeof syncPhosphorUserPrompt === "function") syncPhosphorUserPrompt();
-      const confirmInput = document.getElementById("phosphorConfirmInput");
-      if (confirmInput) {
-        confirmInput.focus();
-        confirmInput.scrollIntoView({ block: "end" });
-      }
     }
+    focusActiveTextbox(true);
+    requestAnimationFrame(() => focusActiveTextbox(true));
   }
 }
 
@@ -1241,16 +1326,302 @@ var stdout = document.getElementById("stdout");
 const input = document.getElementById("stdin");
 const phosphorConfirmInput = document.getElementById("phosphorConfirmInput");
 
+const TERMINAL_COMMANDS = [
+  "games",
+  "youtube",
+  "radio",
+  "proxy",
+  "editor",
+  "phosphor",
+  "sudo phosphor",
+  "settings",
+  "help",
+  "clear",
+  "login",
+  "admin",
+  "info"
+];
+const commandHistory = [];
+let historyIndex = -1;
+let historyDraft = "";
+let terminalKillBuffer = "";
+
+function scrollTerminalToPrompt() {
+  const scroll = document.getElementById("commandInput");
+  if (scroll) scroll.scrollIntoView({ block: "end" });
+}
+
+function moveWordBackward(str, pos) {
+  let idx = pos;
+  while (idx > 0 && !/[a-zA-Z0-9]/.test(str[idx - 1])) idx--;
+  while (idx > 0 && /[a-zA-Z0-9]/.test(str[idx - 1])) idx--;
+  return idx;
+}
+
+function moveWordForward(str, pos) {
+  let idx = pos;
+  while (idx < str.length && !/[a-zA-Z0-9]/.test(str[idx])) idx++;
+  while (idx < str.length && /[a-zA-Z0-9]/.test(str[idx])) idx++;
+  return idx;
+}
+
+function getLongestCommonPrefix(items) {
+  if (!items || items.length === 0) return "";
+  let prefix = items[0];
+  for (let i = 1; i < items.length; i++) {
+    while (!items[i].startsWith(prefix)) {
+      prefix = prefix.slice(0, -1);
+      if (!prefix) return "";
+    }
+  }
+  return prefix;
+}
+
+function autocompleteTerminalCommand() {
+  const raw = input.value;
+  const leading = raw.match(/^\s*/)[0];
+  const body = raw.slice(leading.length);
+  const lowerBody = body.toLowerCase();
+
+  let prefixBase = "";
+  let searchPart = lowerBody;
+  let pool = TERMINAL_COMMANDS;
+
+  if (lowerBody.startsWith("help ")) {
+    prefixBase = "help ";
+    searchPart = lowerBody.slice(5);
+    pool = Object.keys(COMMAND_HELP);
+  }
+
+  const matches = pool.filter(cmd => cmd.startsWith(searchPart));
+  if (matches.length === 0) return;
+
+  if (matches.length === 1) {
+    input.value = `${leading}${prefixBase}${matches[0]}`;
+    const len = input.value.length;
+    input.setSelectionRange(len, len);
+    return;
+  }
+
+  const common = getLongestCommonPrefix(matches);
+  if (common.length > searchPart.length) {
+    input.value = `${leading}${prefixBase}${common}`;
+    const len = input.value.length;
+    input.setSelectionRange(len, len);
+    return;
+  }
+
+  const currentUser = document.querySelector(".user")?.textContent.trim() || "guest";
+  appendOutput(`<b>${currentUser}@terminal:~$</b> ${raw}<br>${matches.join("  ")}<br><br>`);
+  scrollTerminalToPrompt();
+}
+
 input.addEventListener("keydown", function(e) {
   if (e.key === "Enter") {
     const command = input.value;
+    if (command.trim() && commandHistory[commandHistory.length - 1] !== command) {
+      commandHistory.push(command);
+    }
+    historyIndex = -1;
+    historyDraft = "";
     const currentUser = document.querySelector(".user")?.textContent.trim() || "guest";
     const userPrompt = `<b>${currentUser}@terminal:~$</b> ${command}<br>`;
     appendOutput(userPrompt);
     handleCommand(command);
     input.value = "";
-    const scroll = document.getElementById("commandInput");
-    if (scroll) scroll.scrollIntoView({ block: "end" });
+    scrollTerminalToPrompt();
+    return;
+  }
+
+  if (e.key === "Tab" && !e.ctrlKey && !e.altKey && !e.metaKey) {
+    e.preventDefault();
+    autocompleteTerminalCommand();
+    return;
+  }
+
+  const key = e.key.toLowerCase();
+  const val = input.value;
+  const start = input.selectionStart ?? val.length;
+  const end = input.selectionEnd ?? val.length;
+
+  if (e.key === "ArrowUp" && !e.ctrlKey && !e.altKey && !e.metaKey || (e.ctrlKey && !e.altKey && !e.metaKey && key === "p")) {
+    e.preventDefault();
+    if (commandHistory.length === 0) return;
+    if (historyIndex === -1) {
+      historyDraft = val;
+      historyIndex = commandHistory.length - 1;
+    } else if (historyIndex > 0) {
+      historyIndex--;
+    }
+    input.value = commandHistory[historyIndex];
+    const len = input.value.length;
+    input.setSelectionRange(len, len);
+    return;
+  }
+
+  if (e.key === "ArrowDown" && !e.ctrlKey && !e.altKey && !e.metaKey || (e.ctrlKey && !e.altKey && !e.metaKey && key === "n")) {
+    e.preventDefault();
+    if (historyIndex === -1) return;
+    if (historyIndex < commandHistory.length - 1) {
+      historyIndex++;
+      input.value = commandHistory[historyIndex];
+    } else {
+      historyIndex = -1;
+      input.value = historyDraft;
+    }
+    const len = input.value.length;
+    input.setSelectionRange(len, len);
+    return;
+  }
+
+  if (e.ctrlKey && !e.altKey && !e.metaKey) {
+    if (key === "a") {
+      e.preventDefault();
+      input.setSelectionRange(0, 0);
+      return;
+    }
+    if (key === "e") {
+      e.preventDefault();
+      input.setSelectionRange(val.length, val.length);
+      return;
+    }
+    if (key === "b") {
+      e.preventDefault();
+      const pos = Math.max(0, start - 1);
+      input.setSelectionRange(pos, pos);
+      return;
+    }
+    if (key === "f") {
+      e.preventDefault();
+      const pos = Math.min(val.length, end + 1);
+      input.setSelectionRange(pos, pos);
+      return;
+    }
+    if (e.key === "ArrowLeft") {
+      e.preventDefault();
+      const pos = moveWordBackward(val, start);
+      input.setSelectionRange(pos, pos);
+      return;
+    }
+    if (e.key === "ArrowRight") {
+      e.preventDefault();
+      const pos = moveWordForward(val, end);
+      input.setSelectionRange(pos, pos);
+      return;
+    }
+    if (key === "u") {
+      e.preventDefault();
+      if (start > 0) {
+        terminalKillBuffer = val.slice(0, start);
+        input.value = val.slice(start);
+        input.setSelectionRange(0, 0);
+      }
+      return;
+    }
+    if (key === "k") {
+      e.preventDefault();
+      if (start < val.length) {
+        terminalKillBuffer = val.slice(start);
+        input.value = val.slice(0, start);
+        input.setSelectionRange(start, start);
+      }
+      return;
+    }
+    if (key === "w") {
+      e.preventDefault();
+      if (start > 0) {
+        let idx = start;
+        while (idx > 0 && /\s/.test(val[idx - 1])) idx--;
+        while (idx > 0 && !/\s/.test(val[idx - 1])) idx--;
+        terminalKillBuffer = val.slice(idx, start);
+        input.value = val.slice(0, idx) + val.slice(start);
+        input.setSelectionRange(idx, idx);
+      }
+      return;
+    }
+    if (key === "y") {
+      e.preventDefault();
+      if (terminalKillBuffer) {
+        input.value = val.slice(0, start) + terminalKillBuffer + val.slice(end);
+        const nextPos = start + terminalKillBuffer.length;
+        input.setSelectionRange(nextPos, nextPos);
+      }
+      return;
+    }
+    if (key === "d") {
+      e.preventDefault();
+      if (start !== end) {
+        input.value = val.slice(0, start) + val.slice(end);
+        input.setSelectionRange(start, start);
+      } else if (start < val.length) {
+        input.value = val.slice(0, start) + val.slice(start + 1);
+        input.setSelectionRange(start, start);
+      }
+      return;
+    }
+    if (key === "h") {
+      e.preventDefault();
+      if (start !== end) {
+        input.value = val.slice(0, start) + val.slice(end);
+        input.setSelectionRange(start, start);
+      } else if (start > 0) {
+        input.value = val.slice(0, start - 1) + val.slice(start);
+        input.setSelectionRange(start - 1, start - 1);
+      }
+      return;
+    }
+    if (key === "t") {
+      e.preventDefault();
+      if (val.length >= 2 && start > 0) {
+        const pivot = start === val.length ? start - 1 : start;
+        input.value = val.slice(0, pivot - 1) + val[pivot] + val[pivot - 1] + val.slice(pivot + 1);
+        const nextPos = Math.min(val.length, pivot + 1);
+        input.setSelectionRange(nextPos, nextPos);
+      }
+      return;
+    }
+    if (key === "l") {
+      e.preventDefault();
+      clearOutput();
+      scrollTerminalToPrompt();
+      return;
+    }
+    if (key === "c") {
+      const pageSel = window.getSelection()?.toString();
+      if (pageSel || start !== end) return;
+      e.preventDefault();
+      const currentUser = document.querySelector(".user")?.textContent.trim() || "guest";
+      appendOutput(`<b>${currentUser}@terminal:~$</b> ${val}^C<br>`);
+      input.value = "";
+      historyIndex = -1;
+      historyDraft = "";
+      scrollTerminalToPrompt();
+      return;
+    }
+  }
+
+  if (e.altKey && !e.ctrlKey && !e.metaKey) {
+    if (key === "b") {
+      e.preventDefault();
+      const pos = moveWordBackward(val, start);
+      input.setSelectionRange(pos, pos);
+      return;
+    }
+    if (key === "f") {
+      e.preventDefault();
+      const pos = moveWordForward(val, end);
+      input.setSelectionRange(pos, pos);
+      return;
+    }
+    if (key === "d") {
+      e.preventDefault();
+      const idx = moveWordForward(val, start);
+      if (idx > start) {
+        terminalKillBuffer = val.slice(start, idx);
+        input.value = val.slice(0, start) + val.slice(idx);
+        input.setSelectionRange(start, start);
+      }
+    }
   }
 });
 
@@ -1470,8 +1841,7 @@ async function fetchServerInfo() {
       `<br><b>Home Server Health:</b><br>Stats unavailable (Home Server / pm2 unreachable)<br>`
     );
   } finally {
-    const scroll = document.getElementById("commandInput");
-    if (scroll) scroll.scrollIntoView({ block: "end" });
+    scrollTerminalToPrompt();
   }
 }
 
@@ -1501,12 +1871,12 @@ const COMMAND_HELP = {
     Decretum determines the exact form of the threat.<br><br>
 
     Class II<br>
-      Libertas per Scientiam _________ Education about heresy<br>
-      Beati Mundo Corde ______________ Objective criticism about heresy<br>
-      Memento Mori ___________________ Edgy comedy or satire<br><br><br>
+    &nbsp;Libertas per Scientiam _________ Education about heresy<br>
+    &nbsp;Beati Mundo Corde ______________ Objective criticism about heresy<br>
+    &nbsp;Memento Mori ___________________ Edgy comedy or satire<br><br><br>
 
     Class III<br>
-      Haeresis Putredo _______________ Low-quality, mass-produced, or AI-generated<br><br>
+    &nbsp;Haeresis Putredo _______________ Low-quality, mass-produced, or AI-generated<br><br>
 
     If heresy can be traced to a singular person or group of people, they are considered 'heretics'.<br><br>
 
