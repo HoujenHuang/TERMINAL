@@ -13,21 +13,296 @@ const songData = [
 
 const audioBaseUrl = "https://raw.githack.com/HoujenHuang/TERMINAL/main/frontend/static/";
 let radioPlayer = new Audio();
+radioPlayer.crossOrigin = "anonymous";
 let searchPlayer = null;
 let currentSongIndex = -1;
+let isRadioEnabled = true;
+let radioStateLoaded = false;
+let radioAudioCtx = null;
+let radioAnalyser = null;
+let radioSource = null;
+let radioFreqData = null;
+let radioCorsFailed = false;
+let radioVisRafId = null;
+let radioVisLevels = [];
+let radioVisSmooth = [];
+let radioVisCols = [];
+let radioVisCharWidth = 0;
+let radioVisLastFrame = 0;
+let radioVisResizeObserver = null;
+
+function loadRadioSettings() {
+  if (radioStateLoaded) return;
+  radioStateLoaded = true;
+  const savedRadio = getCookie("radioEnabled");
+  if (savedRadio !== null && savedRadio !== undefined) {
+    isRadioEnabled = Boolean(savedRadio);
+  }
+}
+
+function updateRadioButtons() {
+  const label = radioPlayer.paused ? "PLAY" : "PAUSE";
+  const playBtn = document.getElementById("playBtn");
+  if (playBtn) playBtn.textContent = label;
+  const panelPlayBtn = document.getElementById("panelPlayBtn");
+  if (panelPlayBtn) panelPlayBtn.textContent = label;
+}
+
+function setupRadioAudioAnalyser() {
+  if (radioCorsFailed) return;
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return;
+    if (!radioAudioCtx) {
+      radioAudioCtx = new AudioCtx();
+      radioAnalyser = radioAudioCtx.createAnalyser();
+      radioAnalyser.fftSize = 256;
+      radioAnalyser.smoothingTimeConstant = 0.85;
+      radioSource = radioAudioCtx.createMediaElementSource(radioPlayer);
+      radioSource.connect(radioAnalyser);
+      radioAnalyser.connect(radioAudioCtx.destination);
+      radioFreqData = new Uint8Array(radioAnalyser.frequencyBinCount);
+    }
+    if (radioAudioCtx.state === "suspended") {
+      radioAudioCtx.resume().catch(() => {});
+    }
+  } catch (e) {}
+}
+
+function measureRadioBarCharWidth(el) {
+  const probe = document.createElement("div");
+  probe.className = "radio-bar-block";
+  probe.textContent = "▂";
+  probe.style.cssText = "position:absolute;visibility:hidden;pointer-events:none;white-space:pre;";
+  el.appendChild(probe);
+  const w = probe.getBoundingClientRect().width;
+  probe.remove();
+  return w > 0 ? w : 10;
+}
+
+function updateRadioVisualizerLayout() {
+  const visEl = document.getElementById("radioVisualizer");
+  if (!visEl) return;
+  const width = visEl.clientWidth;
+  if (width <= 0) return;
+
+  const charWidth = measureRadioBarCharWidth(visEl);
+  const colWidth = Math.ceil(charWidth);
+  const minGap = 2;
+  const barCount = Math.max(5, Math.floor((width + minGap) / (colWidth + minGap)));
+
+  if (radioVisCols.length === barCount && radioVisCharWidth === colWidth) return;
+
+  radioVisCharWidth = colWidth;
+  visEl.innerHTML = "";
+  radioVisCols = [];
+  radioVisLevels = new Array(barCount).fill(0);
+  radioVisSmooth = new Array(barCount).fill(0);
+
+  for (let i = 0; i < barCount; i++) {
+    const col = document.createElement("div");
+    col.className = "radio-bar-col";
+    col.style.width = `${colWidth}px`;
+    col.dataset.level = "0";
+    const blocks = [];
+    for (let r = 0; r < 5; r++) {
+      const block = document.createElement("div");
+      block.className = "radio-bar-block";
+      block.textContent = "▂";
+      col.appendChild(block);
+      blocks.push(block);
+    }
+    visEl.appendChild(col);
+    radioVisCols.push({ col, blocks });
+  }
+}
+
+function initRadioVisualizerObserver() {
+  const visEl = document.getElementById("radioVisualizer");
+  if (!visEl || typeof ResizeObserver === "undefined" || radioVisResizeObserver) return;
+  radioVisResizeObserver = new ResizeObserver(() => {
+    updateRadioVisualizerLayout();
+    if (!radioPlayer.paused) startRadioVisualizer();
+  });
+  radioVisResizeObserver.observe(visEl);
+}
+
+function setRadioVisualizerCol(colEntry, level) {
+  const lvlStr = String(level);
+  if (colEntry.col.dataset.level === lvlStr) return;
+  colEntry.col.dataset.level = lvlStr;
+  for (let r = 0; r < 5; r++) {
+    colEntry.blocks[r].style.visibility = r < level ? "visible" : "hidden";
+  }
+}
+
+function renderRadioVisualizer(now = performance.now()) {
+  const canRun = typeof shouldRun === "function" ? shouldRun() : true;
+  if (!canRun) {
+    radioVisRafId = null;
+    return;
+  }
+
+  const visEl = document.getElementById("radioVisualizer");
+  if (!visEl || visEl.clientWidth <= 0) {
+    radioVisRafId = null;
+    return;
+  }
+
+  if (radioVisCols.length === 0) {
+    updateRadioVisualizerLayout();
+  }
+
+  if (now - radioVisLastFrame < 40) {
+    radioVisRafId = requestAnimationFrame(renderRadioVisualizer);
+    return;
+  }
+  radioVisLastFrame = now;
+
+  const barCount = radioVisCols.length;
+  const isPlaying = !radioPlayer.paused && !radioPlayer.ended;
+  let anyActive = false;
+
+  if (isPlaying && radioAnalyser && radioFreqData) {
+    radioAnalyser.getByteFrequencyData(radioFreqData);
+    const maxBin = Math.min(72, radioFreqData.length - 1);
+
+    for (let i = 0; i < barCount; i++) {
+      const t0 = i / barCount;
+      const t1 = (i + 1) / barCount;
+      const binStart = Math.floor(Math.pow(t0, 1.35) * maxBin);
+      const binEnd = Math.max(binStart, Math.floor(Math.pow(t1, 1.35) * maxBin));
+      let sum = 0;
+      let count = 0;
+      for (let b = binStart; b <= binEnd && b < radioFreqData.length; b++) {
+        sum += radioFreqData[b];
+        count++;
+      }
+      const avg = count > 0 ? sum / count : 0;
+      const boost = 1 + (i / barCount) * 0.45;
+      const scaled = Math.min(255, avg * boost);
+      const targetFloat = scaled < 18 ? 0 : Math.min(5, ((scaled - 18) / 200) * 5);
+
+      const currentSmooth = radioVisSmooth[i] || 0;
+      const rate = targetFloat > currentSmooth ? 0.45 : 0.22;
+      const nextSmooth = currentSmooth + (targetFloat - currentSmooth) * rate;
+      radioVisSmooth[i] = nextSmooth;
+
+      const prevLevel = radioVisLevels[i] || 0;
+      let nextLevel = Math.round(nextSmooth);
+      if (Math.abs(nextSmooth - prevLevel) < 0.35) {
+        nextLevel = prevLevel;
+      }
+      if (nextSmooth < 0.15) nextLevel = 0;
+
+      radioVisLevels[i] = nextLevel;
+      if (nextLevel > 0) anyActive = true;
+      setRadioVisualizerCol(radioVisCols[i], nextLevel);
+    }
+    radioVisRafId = requestAnimationFrame(renderRadioVisualizer);
+    return;
+  }
+
+  for (let i = 0; i < barCount; i++) {
+    if ((radioVisSmooth[i] || 0) > 0) {
+      radioVisSmooth[i] = Math.max(0, radioVisSmooth[i] - 0.35);
+      const nextLevel = radioVisSmooth[i] < 0.15 ? 0 : Math.round(radioVisSmooth[i]);
+      radioVisLevels[i] = nextLevel;
+      if (nextLevel > 0 || radioVisSmooth[i] > 0) anyActive = true;
+    } else {
+      radioVisLevels[i] = 0;
+    }
+    setRadioVisualizerCol(radioVisCols[i], radioVisLevels[i]);
+  }
+
+  if (isPlaying || anyActive) {
+    radioVisRafId = requestAnimationFrame(renderRadioVisualizer);
+  } else {
+    radioVisRafId = null;
+  }
+}
+
+function startRadioVisualizer() {
+  const canRun = typeof shouldRun === "function" ? shouldRun() : true;
+  if (!canRun || radioVisRafId) return;
+  updateRadioVisualizerLayout();
+  radioVisLastFrame = 0;
+  radioVisRafId = requestAnimationFrame(renderRadioVisualizer);
+}
+
+function stopRadioVisualizer() {
+  if (radioVisRafId) {
+    cancelAnimationFrame(radioVisRafId);
+    radioVisRafId = null;
+  }
+  for (let i = 0; i < radioVisCols.length; i++) {
+    radioVisSmooth[i] = 0;
+    radioVisLevels[i] = 0;
+    setRadioVisualizerCol(radioVisCols[i], 0);
+  }
+}
 
 function getRandomSong() {
   return songData[Math.floor(Math.random() * songData.length)];
 }
 
-function playNewRadioSong() {
-  const song = getRandomSong();
+function playNewRadioSong(shouldPlay = isRadioEnabled) {
+  let song = getRandomSong();
+  let attempts = 0;
+  while (songData.length > 1 && radioPlayer.src === audioBaseUrl + song.filename && attempts < 5) {
+    song = getRandomSong();
+    attempts++;
+  }
   radioPlayer.src = audioBaseUrl + song.filename;
   updateTitleDisplay(song.title);
-  radioPlayer.play().catch(() => {});
+  if (shouldPlay) {
+    setupRadioAudioAnalyser();
+    radioPlayer.play().catch(() => {});
+  }
+  updateRadioButtons();
 }
 
-radioPlayer.addEventListener('ended', playNewRadioSong);
+function nextRadioSong() {
+  isRadioEnabled = true;
+  setCookie("radioEnabled", true, 30);
+  if (searchPlayer && typeof searchPlayer.getPlayerState === "function" && searchPlayer.getPlayerState() === YT.PlayerState.PLAYING) {
+    searchPlayer.pauseVideo();
+  }
+  playNewRadioSong(true);
+}
+
+radioPlayer.addEventListener("ended", () => {
+  if (isRadioEnabled) playNewRadioSong(true);
+});
+radioPlayer.addEventListener("play", () => {
+  updateRadioButtons();
+  startRadioVisualizer();
+});
+radioPlayer.addEventListener("playing", () => {
+  updateRadioButtons();
+  startRadioVisualizer();
+});
+radioPlayer.addEventListener("pause", () => {
+  updateRadioButtons();
+  startRadioVisualizer();
+});
+radioPlayer.addEventListener("error", () => {
+  if (!radioCorsFailed && !radioSource && radioPlayer.crossOrigin) {
+    radioCorsFailed = true;
+    radioPlayer.crossOrigin = null;
+    const currentSrc = radioPlayer.src;
+    if (currentSrc) {
+      radioPlayer.src = currentSrc;
+      if (isRadioEnabled) radioPlayer.play().catch(() => {});
+    }
+  }
+});
+
+document.addEventListener("DOMContentLoaded", () => {
+  loadRadioSettings();
+  updateRadioButtons();
+  initRadioVisualizerObserver();
+});
 
 var start = false;
 
@@ -46,8 +321,9 @@ function handleStartupInput(event) {
   start = true;
   window.removeEventListener("keydown", handleStartupInput);
 
+  loadRadioSettings();
   radioPlayer.volume = 0.5;
-  playNewRadioSong();
+  playNewRadioSong(isRadioEnabled);
 
   load("[ OK ] DOM fully loaded");
   document.body.classList.add("flicker");
@@ -263,6 +539,10 @@ function setGlobalFont(fontFamily) {
 
   if (typeof refreshEditorMetrics === "function") {
     refreshEditorMetrics();
+  }
+
+  if (typeof updateRadioVisualizerLayout === "function") {
+    updateRadioVisualizerLayout();
   }
 
   setCookie("selectedFont", fontFamily, 30);
@@ -2220,27 +2500,46 @@ window.onYouTubeIframeAPIReady = function() {
 function onSearchPlayerStateChange(event) {
   if (event.data === YT.PlayerState.PLAYING) {
     radioPlayer.pause();
-    document.getElementById("playBtn").textContent = "> PLAY";
+    updateRadioButtons();
   } else if (event.data === YT.PlayerState.PAUSED || event.data === YT.PlayerState.ENDED) {
-    radioPlayer.play();
-    document.getElementById("playBtn").textContent = "> PAUSE";
+    if (isRadioEnabled) {
+      if (!radioPlayer.src) {
+        playNewRadioSong(true);
+      } else {
+        setupRadioAudioAnalyser();
+        radioPlayer.play().catch(() => {});
+      }
+    }
+    updateRadioButtons();
   }
 }
 
 function togglePlayback() {
-  const btn = document.getElementById("playBtn");
   if (radioPlayer.paused) {
-    if (searchPlayer && searchPlayer.getPlayerState() === YT.PlayerState.PLAYING) searchPlayer.pauseVideo();
-    radioPlayer.play();
-    btn.textContent = "> PAUSE";
+    isRadioEnabled = true;
+    setCookie("radioEnabled", true, 30);
+    if (searchPlayer && typeof searchPlayer.getPlayerState === "function" && searchPlayer.getPlayerState() === YT.PlayerState.PLAYING) {
+      searchPlayer.pauseVideo();
+    }
+    if (!radioPlayer.src) {
+      playNewRadioSong(true);
+    } else {
+      setupRadioAudioAnalyser();
+      radioPlayer.play().catch(() => {});
+    }
   } else {
+    isRadioEnabled = false;
+    setCookie("radioEnabled", false, 30);
     radioPlayer.pause();
-    btn.textContent = "> PLAY";
   }
+  updateRadioButtons();
 }
 
 function updateTitleDisplay(title) {
-  document.getElementById("songTitle").textContent = `NOW PLAYING: ${title}`;
+  const songTitleEl = document.getElementById("songTitle");
+  if (songTitleEl) songTitleEl.textContent = `NOW PLAYING: ${title}`;
+  const panelSongTitleEl = document.getElementById("panelSongTitle");
+  if (panelSongTitleEl) panelSongTitleEl.textContent = title;
 }
 
 // Tsarevich
