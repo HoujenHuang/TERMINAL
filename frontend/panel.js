@@ -4,42 +4,43 @@ let isTabVisible = !document.hidden;
 let tabHiddenTime = 0;
 
 document.addEventListener("visibilitychange", () => {
- const now = performance.now();
- if (document.hidden) {
-   isTabVisible = false;
-   tabHiddenTime = now;
- } else {
-   isTabVisible = true;
-   if (tabHiddenTime > 0) {
-     const timeHidden = now - tabHiddenTime;
-     pauseChartTimeline(timeHidden);
-     tabHiddenTime = 0;
-   }
-   if (start && typeof resumeFPS === "function") {
-     resumeFPS();
-   }
- }
+  const now = performance.now();
+  if (document.hidden) {
+    isTabVisible = false;
+    tabHiddenTime = now;
+  } else {
+    isTabVisible = true;
+    if (tabHiddenTime > 0) {
+      const timeHidden = now - tabHiddenTime;
+      pauseChartTimeline(timeHidden);
+      tabHiddenTime = 0;
+    }
+    if (start && typeof resumeFPS === "function") {
+      resumeFPS();
+    }
+  }
 });
 
 function toggleBatterySaver() {
- isActive = !isActive;
+  isActive = !isActive;
 
- if (!isActive) {
-   Object.values(charts).forEach(chart => {
-     if (chart && chart.el) {
-       const ctx = chart.el.getContext("2d");
-       ctx.clearRect(0, 0, chart.el.width, chart.el.height);
-     }
-   });
-   closeSide();
- } else if (!document.hidden) {
-   if (typeof resumeFPS === "function") resumeFPS();
-   if (admin && typeof renderAdminDashboard === "function") renderAdminDashboard();
- }
+  if (!isActive) {
+    Object.values(charts).forEach(chart => {
+      if (chart && chart.el) {
+        const ctx = chart.el.getContext("2d");
+        ctx.clearRect(0, 0, chart.el.width, chart.el.height);
+      }
+    });
+    if (typeof stopRadioVisualizer === "function") stopRadioVisualizer();
+    closeSide();
+  } else if (!document.hidden) {
+    if (typeof resumeFPS === "function") resumeFPS();
+    if (admin && typeof renderAdminDashboard === "function") renderAdminDashboard();
+  }
 }
 
 function shouldRun() {
- return isActive && isTabVisible;
+  return isActive && isTabVisible;
 }
 
 // Time
@@ -783,63 +784,66 @@ let fpsRafId = null;
 let smoothedFps = 60;
 
 function checkFPS(now = performance.now()) {
- if (!shouldRun()) {
-   if (fpsRafId) {
-     cancelAnimationFrame(fpsRafId);
-     fpsRafId = null;
-   }
-   return;
- }
+  if (!shouldRun()) {
+    if (fpsRafId) {
+      cancelAnimationFrame(fpsRafId);
+      fpsRafId = null;
+    }
+    return;
+  }
 
- frames++;
+  frames++;
 
- if (now >= lastSampleTime + 1000) {
-   const delta = now - lastSampleTime;
+  if (now >= lastSampleTime + 1000) {
+    const delta = now - lastSampleTime;
 
-   if (delta < 2000) {
-     const rawFps = Math.round((frames * 1000) / delta);
-     smoothedFps = Math.round(smoothedFps * 0.7 + rawFps * 0.3);
-     charts.fps.text.innerText = `${smoothedFps} FPS`;
-     pushChartMetric("fps", smoothedFps);
+    if (delta < 2000) {
+      const rawFps = Math.round((frames * 1000) / delta);
+      smoothedFps = Math.round(smoothedFps * 0.7 + rawFps * 0.3);
+      charts.fps.text.innerText = `${smoothedFps} FPS`;
+      pushChartMetric("fps", smoothedFps);
 
-     if (!isFPSInit) {
-       load(`[ OK ] FPS initialized: ${smoothedFps}`);
-       isFPSInit = true;
-     }
-   }
+      if (!isFPSInit) {
+        load(`[ OK ] FPS initialized: ${smoothedFps}`);
+        isFPSInit = true;
+      }
+    }
 
-   frames = 0;
-   lastSampleTime = now;
- }
+    frames = 0;
+    lastSampleTime = now;
+  }
 
- const showAdminGraphs = typeof admin !== "undefined" && admin && typeof isAdminGraphMode !== "undefined" && isAdminGraphMode;
+  const showAdminGraphs = typeof admin !== "undefined" && admin && typeof isAdminGraphMode !== "undefined" && isAdminGraphMode;
 
- if (showAdminGraphs) {
-   renderChart("cpu", now);
-   renderChart("hostMem", now);
-   renderAdminCombinedSpeedChart(now);
- } else {
-   renderChart("fps", now);
-   renderChart("memory", now);
-   renderCombinedSpeedChart(now);
- }
+  if (showAdminGraphs) {
+    renderChart("cpu", now);
+    renderChart("hostMem", now);
+    renderAdminCombinedSpeedChart(now);
+  } else {
+    renderChart("fps", now);
+    renderChart("memory", now);
+    renderCombinedSpeedChart(now);
+  }
 
- fpsRafId = requestAnimationFrame(checkFPS);
+  fpsRafId = requestAnimationFrame(checkFPS);
 }
 
 function resumeFPS() {
- if (!start || !isActive) return;
- if (fpsRafId) return;
- frames = 0;
- const now = performance.now();
- lastSampleTime = now;
- fpsRafId = requestAnimationFrame(checkFPS);
+  if (!start || !isActive) return;
+  if (typeof startRadioVisualizer === "function" && typeof radioPlayer !== "undefined" && !radioPlayer.paused) {
+    startRadioVisualizer();
+  }
+  if (fpsRafId) return;
+  frames = 0;
+  const now = performance.now();
+  lastSampleTime = now;
+  fpsRafId = requestAnimationFrame(checkFPS);
 }
 
 const origOpenSide = openSide;
 openSide = function() {
- origOpenSide();
- resumeFPS();
+  origOpenSide();
+  resumeFPS();
 };
 
 // Memory
