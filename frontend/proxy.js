@@ -1,4 +1,3 @@
-// Proxy
 const WASM_URL = "https://cdn.jsdelivr.net/npm/libcurl.js@0.7.1/libcurl.wasm";
 
 const SEARCH_ENGINE = "https://duckduckgo.com/html/?q=";
@@ -234,6 +233,45 @@ if (applyModalBtn) applyModalBtn.onclick = applyProfile;
 function hookLibcurlFetch() {
   if (typeof libcurl === "undefined" || typeof libcurl.fetch !== "function" || libcurl.__proxySourceHooked) return;
   const origFetch = libcurl.fetch.bind(libcurl);
+  const MAX_CONCURRENT_CURL = 8;
+  let activeCurlCount = 0;
+  const curlQueue = [];
+
+  function acquireCurlSlot(isHighPriority, signal) {
+    if (signal && signal.aborted) {
+      return Promise.reject(signal.reason || new DOMException("Aborted", "AbortError"));
+    }
+    if (activeCurlCount < MAX_CONCURRENT_CURL) {
+      activeCurlCount++;
+      return Promise.resolve();
+    }
+    return new Promise((resolve, reject) => {
+      const entry = { resolve, reject, signal, onAbort: null };
+      if (signal && typeof signal.addEventListener === "function") {
+        entry.onAbort = () => {
+          const idx = curlQueue.indexOf(entry);
+          if (idx !== -1) curlQueue.splice(idx, 1);
+          reject(signal.reason || new DOMException("Aborted", "AbortError"));
+        };
+        signal.addEventListener("abort", entry.onAbort, { once: true });
+      }
+      if (isHighPriority) curlQueue.unshift(entry);
+      else curlQueue.push(entry);
+    });
+  }
+
+  function releaseCurlSlot() {
+    activeCurlCount = Math.max(0, activeCurlCount - 1);
+    while (activeCurlCount < MAX_CONCURRENT_CURL && curlQueue.length > 0) {
+      const next = curlQueue.shift();
+      if (next.onAbort && next.signal) {
+        next.signal.removeEventListener("abort", next.onAbort);
+      }
+      activeCurlCount++;
+      next.resolve();
+    }
+  }
+
   libcurl.fetch = async function(url, options) {
     window.__proxyCookies = window.__proxyCookies || new Map();
     let host = "";
@@ -275,6 +313,10 @@ function hookLibcurlFetch() {
     }
     nextOptions.headers = hdrs;
 
+    const destKey = Object.keys(hdrs).find(k => k.toLowerCase() === "sec-fetch-dest");
+    const isHighPriority = nextOptions.priority === "high" || (destKey && String(hdrs[destKey]).toLowerCase() === "document");
+
+    await acquireCurlSlot(isHighPriority, nextOptions.signal);
     try {
       const res = await origFetch(url, nextOptions);
       let finalHost = host;
@@ -331,6 +373,8 @@ function hookLibcurlFetch() {
         recordProxySource(url, "ERR");
       }
       throw err;
+    } finally {
+      releaseCurlSlot();
     }
   };
   libcurl.__proxySourceHooked = true;
@@ -446,7 +490,7 @@ function unescapeJsStringLiteral(raw) {
 }
 
 function scanProxyScript(code, scriptUrl, resolveStatic = false) {
-  if (!code || typeof code !== "string") return { chunks: [code || ""], deps: [] };
+  if (!code || typeof code !== "string" || (!code.includes("location") && !code.includes("import") && !code.includes("window") && !code.includes("document") && !code.includes("self") && !code.includes("globalThis") && !code.includes("top") && !code.includes("parent") && (!resolveStatic || !code.includes("from")))) return { chunks: [code || ""], deps: [] };
   const n = code.length;
   let i = 0;
   let lastCopy = 0;
@@ -852,7 +896,7 @@ function rewriteScriptCode(code, scriptUrl) {
 }
 
 function sanitizeCode(code) {
-  if (!code || typeof code !== 'string') return code;
+  if (!code || typeof code !== 'string' || !/location|\b(?:top|parent)\b/i.test(code)) return code;
   return code
     .replace(/(?<![\w$.])(top\.location|window\.top\.location|parent\.location|window\.parent\.location)\s*=/gi, "window.__dummyLocation =")
     .replace(/(?<![\w$.])(window|self|globalThis)\.(top|parent)\b/g, "$1.self")
@@ -1400,11 +1444,18 @@ async function inlineSubresources(doc, baseUrl, iframeTarget) {
   const expectedBlobUrl = iframeTarget?.dataset?.blobUrl || "";
   const isStale = () => !iframeTarget || (expectedBlobUrl && iframeTarget.dataset?.blobUrl !== expectedBlobUrl);
   let cachedLiveDoc = null;
+  let liveDocPromise = null;
   const getLiveDoc = async () => {
     if (isStale()) return null;
     if (cachedLiveDoc && cachedLiveDoc.defaultView) return cachedLiveDoc;
-    cachedLiveDoc = await waitForIframeDocument(iframeTarget, expectedBlobUrl);
-    return cachedLiveDoc;
+    if (!liveDocPromise) {
+      liveDocPromise = waitForIframeDocument(iframeTarget, expectedBlobUrl).then((d) => {
+        cachedLiveDoc = d;
+        liveDocPromise = null;
+        return d;
+      });
+    }
+    return await liveDocPromise;
   };
 
   let completed = 0;
@@ -1435,12 +1486,14 @@ async function inlineSubresources(doc, baseUrl, iframeTarget) {
             const liveStyle = liveDoc.querySelector(`style[data-proxy-style-id="${CSS.escape(styleId)}"]`);
             if (liveStyle) {
               liveStyle.setAttribute("data-proxy-css-inlined", "1");
+              liveStyle.removeAttribute("data-proxy-css-neutralized");
               liveStyle.textContent = updatedCss;
             }
           }
         } catch (_) {}
       }
       reportProgress();
+      await new Promise(r => setTimeout(r, 0));
     }
   }
   if (preInlinedStyles.length > 0) {
@@ -1482,6 +1535,7 @@ async function inlineSubresources(doc, baseUrl, iframeTarget) {
         } catch (_) {}
       }
       reportProgress();
+      await new Promise(r => setTimeout(r, 0));
     }
   }
   if (linkTags.length > 0) {
@@ -1493,7 +1547,11 @@ async function inlineSubresources(doc, baseUrl, iframeTarget) {
   async function imgWorker() {
     while (imgIdx < imgTags.length) {
       if (isStale()) return;
-      const img = imgTags[imgIdx++];
+      const curIdx = imgIdx++;
+      if (curIdx > 0 && curIdx % 4 === 0) {
+        await new Promise(r => setTimeout(r, 0));
+      }
+      const img = imgTags[curIdx];
       const src = img.getAttribute("src");
       if (!src || src.startsWith("data:") || src.startsWith("blob:")) {
         reportProgress();
@@ -1505,7 +1563,7 @@ async function inlineSubresources(doc, baseUrl, iframeTarget) {
         const liveDoc = await getLiveDoc();
         if (liveDoc) {
           preLiveImg = liveDoc.querySelector(`img[src="${CSS.escape(src)}"], img[data-proxied-src="${CSS.escape(absUrl)}"]`);
-          if (preLiveImg && preLiveImg.hasAttribute("data-proxied-loaded")) {
+          if (preLiveImg && (preLiveImg.hasAttribute("data-proxied-loaded") || preLiveImg.hasAttribute("data-proxied-src"))) {
             reportProgress();
             continue;
           }
@@ -1521,7 +1579,7 @@ async function inlineSubresources(doc, baseUrl, iframeTarget) {
           const liveDoc = await getLiveDoc();
           if (liveDoc) {
             const liveImg = preLiveImg || liveDoc.querySelector(`img[src="${CSS.escape(src)}"], img[data-proxied-src="${CSS.escape(absUrl)}"]`);
-            if (liveImg && !liveImg.hasAttribute("data-proxied-loaded")) {
+            if (liveImg && !liveImg.hasAttribute("data-proxied-loaded") && !liveImg.hasAttribute("data-proxied-src")) {
               liveImg.setAttribute("data-proxy-inlined", "1");
               liveImg.setAttribute("data-proxied-loaded", "1");
               liveImg.setAttribute("src", dataUri);
@@ -1541,7 +1599,11 @@ async function inlineSubresources(doc, baseUrl, iframeTarget) {
   async function styleAttrWorker() {
     while (styleIdx < styledEls.length) {
       if (isStale()) return;
-      const el = styledEls[styleIdx++];
+      const curIdx = styleIdx++;
+      if (curIdx > 0 && curIdx % 4 === 0) {
+        await new Promise(r => setTimeout(r, 0));
+      }
+      const el = styledEls[curIdx];
       const rawStyle = el.getAttribute("style") || "";
       const inlinedStyle = await inlineCssUrls(rawStyle, baseUrl);
       if (isStale()) return;
@@ -1551,7 +1613,7 @@ async function inlineSubresources(doc, baseUrl, iframeTarget) {
           const liveDoc = await getLiveDoc();
           if (liveDoc) {
             const liveEl = liveDoc.querySelector(`[style="${CSS.escape(rawStyle)}"]`);
-            if (liveEl) {
+            if (liveEl && !liveEl.hasAttribute("data-proxy-style-inlined")) {
               liveEl.setAttribute("data-proxy-style-inlined", "1");
               liveEl.setAttribute("style", inlinedStyle);
             }
@@ -1863,7 +1925,7 @@ function buildClientShim(targetUrl) {
       }
 
       function sanitizeCode(code) {
-        if (!code || typeof code !== 'string') return code;
+        if (!code || typeof code !== 'string' || !/location|\\b(?:top|parent)\\b/i.test(code)) return code;
         return code
           .replace(/(?<![\\w$.])(top\\.location|window\\.top\\.location|parent\\.location|window\\.parent\\.location)\\s*=/gi, "window.__dummyLocation =")
           .replace(/(?<![\\w$.])(window|self|globalThis)\\.(top|parent)\\b/g, "$1.self")
@@ -2103,9 +2165,13 @@ function buildClientShim(targetUrl) {
         if (srcInit.headers) {
           try {
             if (typeof srcInit.headers.forEach === "function") {
-              srcInit.headers.forEach((v, k) => { safeHeaders[k] = v; });
+              srcInit.headers.forEach((v, k) => {
+                safeHeaders[k] = v;
+              });
             } else if (Array.isArray(srcInit.headers)) {
-              srcInit.headers.forEach(([k, v]) => { safeHeaders[k] = v; });
+              srcInit.headers.forEach(([k, v]) => {
+                safeHeaders[k] = v;
+              });
             } else if (typeof srcInit.headers === "object") {
               Object.assign(safeHeaders, srcInit.headers);
             }
@@ -2147,7 +2213,10 @@ function buildClientShim(targetUrl) {
 
         const curl = getLibcurl();
         if (curl && typeof curl.fetch === "function") {
-          const curlOptions = { method: method, headers: safeHeaders };
+          const curlOptions = {
+            method: method,
+            headers: safeHeaders
+          };
           if (safeBody !== undefined) {
             if (safeBody instanceof Uint8Array) {
               try {
@@ -2164,10 +2233,24 @@ function buildClientShim(targetUrl) {
             }
           }
           if (srcInit.signal) curlOptions.signal = srcInit.signal;
-          return await curl.fetch(reqUrl, curlOptions);
+          const timeoutMs = Number(srcInit.timeout) > 0 ? Number(srcInit.timeout) : 25000;
+          let timerId = null;
+          try {
+            return await Promise.race([
+              curl.fetch(reqUrl, curlOptions),
+              new Promise((_, reject) => {
+                timerId = setTimeout(() => reject(new Error("Proxy tunnel request timeout")), timeoutMs);
+              })
+            ]);
+          } finally {
+            if (timerId !== null) clearTimeout(timerId);
+          }
         }
 
-        const postOptions = { method: method, headers: safeHeaders };
+        const postOptions = {
+          method: method,
+          headers: safeHeaders
+        };
         if (safeBody !== undefined) postOptions.body = safeBody;
 
         return await new Promise((resolve, reject) => {
@@ -2619,37 +2702,90 @@ function buildClientShim(targetUrl) {
         if (!key) return Promise.reject(new Error('Empty asset URL'));
         if (__proxyAssetBlobCache.has(key)) return __proxyAssetBlobCache.get(key);
 
-        const p = (async () => {
-          let curUrl = key;
-          for (let hop = 0; hop < 6; hop++) {
-            const res = await executeTunnelRequest(curUrl, {
-              method: 'GET',
-              headers: {
-                'User-Agent': SPOOFED_UA,
-                'Accept': 'image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8',
-                'Referer': TARGET_URL
-              }
-            });
-            const status = res && typeof res.status === 'number' ? res.status : 200;
-            if (status >= 300 && status < 400) {
-              const loc = getHeaderVal(res.headers, 'location');
-              if (loc) {
-                curUrl = resolveTarget(new URL(loc, curUrl).href);
-                continue;
-              }
-            }
-            if (status >= 400) {
-              throw new Error('Asset HTTP ' + status + ': ' + curUrl);
-            }
-            const buf = await res.arrayBuffer();
-            const mime = inferAssetMime(res.url || curUrl, getHeaderVal(res.headers, 'content-type'));
-            const blob = new Blob([buf], { type: mime });
-            const blobUrl = URL.createObjectURL(blob);
-            __proxyCreatedBlobs.add(blobUrl);
-            return blobUrl;
+        const state = fetchAssetAsBlobUrl.__state || (fetchAssetAsBlobUrl.__state = {
+          active: 0,
+          queue: [],
+          failed: new Map()
+        });
+        const failedAt = state.failed.get(key);
+        if (failedAt && (Date.now() - failedAt) < 60000) {
+          return Promise.reject(new Error('Asset recently failed: ' + key));
+        }
+
+        const acquireSlot = () => {
+          if (state.active < 6) {
+            state.active++;
+            return Promise.resolve();
           }
-          throw new Error('Too many redirects: ' + key);
+          return new Promise((resolve) => state.queue.push(resolve));
+        };
+        const releaseSlot = () => {
+          state.active = Math.max(0, state.active - 1);
+          if (state.queue.length > 0 && state.active < 6) {
+            state.active++;
+            const next = state.queue.shift();
+            next();
+          }
+        };
+
+        const p = (async () => {
+          await acquireSlot();
+          try {
+            let curUrl = key;
+            for (let hop = 0; hop < 6; hop++) {
+              const res = await executeTunnelRequest(curUrl, {
+                method: 'GET',
+                timeout: 10000,
+                headers: {
+                  'User-Agent': SPOOFED_UA,
+                  'Accept': 'image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8',
+                  'Referer': TARGET_URL
+                }
+              });
+              const status = res && typeof res.status === 'number' ? res.status : 200;
+              if (status >= 300 && status < 400) {
+                const loc = getHeaderVal(res.headers, 'location');
+                if (loc) {
+                  curUrl = resolveTarget(new URL(loc, curUrl).href);
+                  continue;
+                }
+              }
+              if (status >= 400) {
+                throw new Error('Asset HTTP ' + status + ': ' + curUrl);
+              }
+              const cl = Number(getHeaderVal(res.headers, 'content-length') || 0);
+              if (cl > 2097152) {
+                throw new Error('Asset too large: ' + curUrl);
+              }
+              let bodyTimer = null;
+              let buf;
+              try {
+                buf = await Promise.race([
+                  res.arrayBuffer(),
+                  new Promise((_, reject) => {
+                    bodyTimer = setTimeout(() => reject(new Error('Asset body timeout')), 10000);
+                  })
+                ]);
+              } finally {
+                if (bodyTimer !== null) clearTimeout(bodyTimer);
+              }
+              if (buf.byteLength > 2097152) {
+                throw new Error('Asset too large: ' + curUrl);
+              }
+              const mime = inferAssetMime(res.url || curUrl, getHeaderVal(res.headers, 'content-type'));
+              const blob = new Blob([buf], {
+                type: mime
+              });
+              const blobUrl = URL.createObjectURL(blob);
+              __proxyCreatedBlobs.add(blobUrl);
+              return blobUrl;
+            }
+            throw new Error('Too many redirects: ' + key);
+          } finally {
+            releaseSlot();
+          }
         })().catch((err) => {
+          state.failed.set(key, Date.now());
           __proxyAssetBlobCache.delete(key);
           throw err;
         });
@@ -2676,8 +2812,10 @@ function buildClientShim(targetUrl) {
         return text.replace(CSS_URL_RE, (full, q1, q2, q3, offset) => {
           const raw = (q1 !== undefined ? q1 : (q2 !== undefined ? q2 : q3)) || '';
           if (!raw || isInternalUrl(raw)) return full;
-          const lastFontFace = text.lastIndexOf('@font-face', offset);
-          const lastCloseBrace = text.lastIndexOf('}', offset);
+          const winStart = Math.max(0, offset - 2048);
+          const lookback = text.slice(winStart, offset);
+          const lastFontFace = lookback.lastIndexOf('@font-face');
+          const lastCloseBrace = lookback.lastIndexOf('}');
           const suffix = text.slice(offset + full.length, offset + full.length + 40);
           if (/\\.(?:woff2?|ttf|otf|eot)(?:[?#]|$)/i.test(raw) || lastFontFace > lastCloseBrace || /^\\s*format\\s*\\(/i.test(suffix)) {
             return 'url("#proxy-pending")';
@@ -2687,7 +2825,7 @@ function buildClientShim(targetUrl) {
       }
 
       async function inlineCssUrlsInShim(cssText, baseUrl) {
-        if (!cssText || typeof cssText !== 'string' || !cssText.includes('url(')) return cssText;
+        if (!cssText || typeof cssText !== 'string' || cssText.length > 2000000 || !cssText.includes('url(')) return cssText;
         const matches = [...cssText.matchAll(CSS_URL_RE)];
         const uniqueMap = new Map();
         const resolveBase = baseUrl || TARGET_URL;
@@ -2706,11 +2844,30 @@ function buildClientShim(targetUrl) {
 
         if (uniqueMap.size === 0) return cssText;
 
+        const entries = [...uniqueMap.entries()];
         const blobMap = new Map();
-        await Promise.allSettled([...uniqueMap.entries()].map(async ([raw, absUrl]) => {
-          const blobUrl = await fetchAssetAsBlobUrl(absUrl);
-          if (blobUrl) blobMap.set(raw, blobUrl);
-        }));
+        const CONCURRENCY = 6;
+        let idx = 0;
+
+        async function worker() {
+          while (idx < entries.length) {
+            const cur = idx++;
+            const [raw, absUrl] = entries[cur];
+            if (cur > 0 && cur % CONCURRENCY === 0) {
+              await new Promise(r => setTimeout(r, 0));
+            }
+            try {
+              const blobUrl = await fetchAssetAsBlobUrl(absUrl);
+              if (blobUrl) blobMap.set(raw, blobUrl);
+            } catch (_) {}
+          }
+        }
+
+        await Promise.all(Array.from({
+          length: Math.min(CONCURRENCY, entries.length)
+        }, worker));
+
+        if (blobMap.size === 0) return cssText;
 
         return cssText.replace(CSS_URL_RE, (full, q1, q2, q3) => {
           const raw = (q1 !== undefined ? q1 : (q2 !== undefined ? q2 : q3)) || '';
@@ -3239,147 +3396,187 @@ function buildClientShim(targetUrl) {
         return count;
       }
 
-      function hydrateProxiedTree(root) {
-        if (!root || typeof root.querySelectorAll !== 'function') return;
+      function hydrateProxiedTree(root, singleOnly = false) {
+        if (!root) return;
         const nodes = [];
         if (root.nodeType === 1) nodes.push(root);
-        root.querySelectorAll('img, source, image, style, link, script, [data-proxied-pending-src], [data-proxied-pending-srcset], [data-proxied-pending-href], [data-proxied-pending-style], [data-proxied-pending-css], [data-proxied-pending-stylesheet], [style]').forEach((el) => nodes.push(el));
+        if (!singleOnly && typeof root.querySelectorAll === 'function') {
+          root.querySelectorAll('img, source, image, style, link, script, [data-proxied-pending-src], [data-proxied-pending-srcset], [data-proxied-pending-href], [data-proxied-pending-style], [data-proxied-pending-css], [data-proxied-pending-stylesheet], [style]').forEach((el) => nodes.push(el));
+        }
 
-        for (const el of nodes) {
-          const tag = el.tagName ? el.tagName.toUpperCase() : '';
+        const hydrateNode = (el) => {
+          if (!el || el.nodeType !== 1 || el.__proxyHydrating) return;
+          el.__proxyHydrating = true;
+          try {
+            const tag = el.tagName ? el.tagName.toUpperCase() : '';
 
-          if (tag === 'SCRIPT' && !el.__proxyScriptProcessed) {
-            const rawScriptSrc = origGetAttribute.call(el, 'src');
-            if (rawScriptSrc && !isInternalUrl(rawScriptSrc) && !origGetAttribute.call(el, 'data-proxied-src')) {
-              el.__proxyScriptProcessed = true;
-              const absScriptSrc = resolveTarget(rawScriptSrc);
-              origSetAttribute.call(el, 'data-proxied-src', absScriptSrc);
-              origRemoveAttribute.call(el, 'src');
-              executeTunnelRequest(absScriptSrc, { method: 'GET' })
-                .then(async (res) => {
-                  if (res && typeof res.status === 'number' && res.status >= 400) throw new Error('HTTP ' + res.status);
-                  const buf = await res.arrayBuffer();
-                  const rawJs = new TextDecoder().decode(buf);
-                  const runner = origCreateElement('script');
-                  if (el.type) runner.type = el.type;
-                  if (el.noModule) runner.noModule = el.noModule;
-                  runner.setAttribute('data-proxied-src', absScriptSrc);
-                  runner.__proxyScriptProcessed = true;
-                  runner.textContent = sanitizeCode(rewriteScriptCodeInShim(rawJs, absScriptSrc));
-                  activeCurrentScript = el;
-                  (document.head || document.documentElement).appendChild(runner);
-                  activeCurrentScript = null;
-                  if (runner.type !== 'module') runner.remove();
-                  el.dispatchEvent(new Event('load'));
-                  if (typeof el.onload === 'function') {
-                    try { el.onload(new Event('load')); } catch (_) {}
-                  }
-                })
-                .catch(() => {
-                  el.dispatchEvent(new Event('error'));
-                  if (typeof el.onerror === 'function') {
-                    try { el.onerror(new Event('error')); } catch (_) {}
-                  }
-                });
-            }
-            continue;
-          }
-
-          if (!(tag === 'IMG' && (origHasAttribute.call(el, 'data-proxy-inlined') || origHasAttribute.call(el, 'data-proxied-loaded')))) {
-            const pendingSrc = origGetAttribute.call(el, 'data-proxied-pending-src');
-            if (pendingSrc) {
-              origRemoveAttribute.call(el, 'data-proxied-pending-src');
-              if (tag === 'IMG') loadProxiedImgSrc(el, pendingSrc);
-              else if (tag === 'SOURCE') loadProxiedSourceEl(el, 'src', pendingSrc);
-            } else if (tag === 'IMG') {
-              const rawSrc = origGetAttribute.call(el, 'src');
-              if (rawSrc && !isInternalUrl(rawSrc) && origGetAttribute.call(el, 'data-proxied-src') !== resolveTarget(rawSrc)) {
-                loadProxiedImgSrc(el, rawSrc);
+            if (tag === 'SCRIPT' && !el.__proxyScriptProcessed) {
+              const rawScriptSrc = origGetAttribute.call(el, 'src');
+              if (rawScriptSrc && !isInternalUrl(rawScriptSrc) && !origGetAttribute.call(el, 'data-proxied-src')) {
+                el.__proxyScriptProcessed = true;
+                const absScriptSrc = resolveTarget(rawScriptSrc);
+                origSetAttribute.call(el, 'data-proxied-src', absScriptSrc);
+                origRemoveAttribute.call(el, 'src');
+                executeTunnelRequest(absScriptSrc, {
+                    method: 'GET'
+                  })
+                  .then(async (res) => {
+                    if (res && typeof res.status === 'number' && res.status >= 400) throw new Error('HTTP ' + res.status);
+                    const buf = await res.arrayBuffer();
+                    const rawJs = new TextDecoder().decode(buf);
+                    const runner = origCreateElement('script');
+                    if (el.type) runner.type = el.type;
+                    if (el.noModule) runner.noModule = el.noModule;
+                    runner.setAttribute('data-proxied-src', absScriptSrc);
+                    runner.__proxyScriptProcessed = true;
+                    runner.textContent = sanitizeCode(rewriteScriptCodeInShim(rawJs, absScriptSrc));
+                    activeCurrentScript = el;
+                    (document.head || document.documentElement).appendChild(runner);
+                    activeCurrentScript = null;
+                    if (runner.type !== 'module') runner.remove();
+                    el.dispatchEvent(new Event('load'));
+                    if (typeof el.onload === 'function') {
+                      try {
+                        el.onload(new Event('load'));
+                      } catch (_) {}
+                    }
+                  })
+                  .catch(() => {
+                    el.dispatchEvent(new Event('error'));
+                    if (typeof el.onerror === 'function') {
+                      try {
+                        el.onerror(new Event('error'));
+                      } catch (_) {}
+                    }
+                  });
               }
-            } else if (tag === 'SOURCE') {
-              const rawSrc = origGetAttribute.call(el, 'src');
-              if (rawSrc && !isInternalUrl(rawSrc) && origGetAttribute.call(el, 'data-proxied-src') !== resolveTarget(rawSrc)) {
-                loadProxiedSourceEl(el, 'src', rawSrc);
-              }
+              return;
             }
 
-            const pendingSrcset = origGetAttribute.call(el, 'data-proxied-pending-srcset');
-            if (pendingSrcset) {
-              origRemoveAttribute.call(el, 'data-proxied-pending-srcset');
-              if (tag === 'IMG') loadProxiedImgSrcset(el, pendingSrcset);
-              else if (tag === 'SOURCE') loadProxiedSourceEl(el, 'srcset', pendingSrcset);
-            } else if (tag === 'IMG') {
-              const rawSrcset = origGetAttribute.call(el, 'srcset');
-              if (rawSrcset && !isInternalUrl(rawSrcset)) {
-                origRemoveAttribute.call(el, 'srcset');
-                loadProxiedImgSrcset(el, rawSrcset);
+            if (!(tag === 'IMG' && (origHasAttribute.call(el, 'data-proxy-inlined') || origHasAttribute.call(el, 'data-proxied-loaded')))) {
+              const pendingSrc = origGetAttribute.call(el, 'data-proxied-pending-src');
+              if (pendingSrc) {
+                origRemoveAttribute.call(el, 'data-proxied-pending-src');
+                if (tag === 'IMG') loadProxiedImgSrc(el, pendingSrc);
+                else if (tag === 'SOURCE') loadProxiedSourceEl(el, 'src', pendingSrc);
+              } else if (tag === 'IMG') {
+                const rawSrc = origGetAttribute.call(el, 'src');
+                if (rawSrc && !isInternalUrl(rawSrc) && origGetAttribute.call(el, 'data-proxied-src') !== resolveTarget(rawSrc)) {
+                  loadProxiedImgSrc(el, rawSrc);
+                }
+              } else if (tag === 'SOURCE') {
+                const rawSrc = origGetAttribute.call(el, 'src');
+                if (rawSrc && !isInternalUrl(rawSrc) && origGetAttribute.call(el, 'data-proxied-src') !== resolveTarget(rawSrc)) {
+                  loadProxiedSourceEl(el, 'src', rawSrc);
+                }
               }
-            } else if (tag === 'SOURCE') {
-              const rawSrcset = origGetAttribute.call(el, 'srcset');
-              if (rawSrcset && !isInternalUrl(rawSrcset)) {
-                origRemoveAttribute.call(el, 'srcset');
-                loadProxiedSourceEl(el, 'srcset', rawSrcset);
+
+              const pendingSrcset = origGetAttribute.call(el, 'data-proxied-pending-srcset');
+              if (pendingSrcset) {
+                origRemoveAttribute.call(el, 'data-proxied-pending-srcset');
+                if (tag === 'IMG') loadProxiedImgSrcset(el, pendingSrcset);
+                else if (tag === 'SOURCE') loadProxiedSourceEl(el, 'srcset', pendingSrcset);
+              } else if (tag === 'IMG') {
+                const rawSrcset = origGetAttribute.call(el, 'srcset');
+                if (rawSrcset && !isInternalUrl(rawSrcset)) {
+                  origRemoveAttribute.call(el, 'srcset');
+                  loadProxiedImgSrcset(el, rawSrcset);
+                }
+              } else if (tag === 'SOURCE') {
+                const rawSrcset = origGetAttribute.call(el, 'srcset');
+                if (rawSrcset && !isInternalUrl(rawSrcset)) {
+                  origRemoveAttribute.call(el, 'srcset');
+                  loadProxiedSourceEl(el, 'srcset', rawSrcset);
+                }
               }
             }
-          }
 
-          const pendingHref = origGetAttribute.call(el, 'data-proxied-pending-href');
-          if (pendingHref) {
-            origRemoveAttribute.call(el, 'data-proxied-pending-href');
-            if (tag === 'IMAGE') loadProxiedSvgImage(el, 'href', pendingHref, null);
-          } else if (tag === 'IMAGE') {
-            const rawHref = origGetAttribute.call(el, 'href') || origGetAttribute.call(el, 'xlink:href');
-            if (rawHref && !isInternalUrl(rawHref) && origGetAttribute.call(el, 'data-proxied-href') !== resolveTarget(rawHref)) {
-              loadProxiedSvgImage(el, origGetAttribute.call(el, 'href') ? 'href' : 'xlink:href', rawHref, null);
+            const pendingHref = origGetAttribute.call(el, 'data-proxied-pending-href');
+            if (pendingHref) {
+              origRemoveAttribute.call(el, 'data-proxied-pending-href');
+              if (tag === 'IMAGE') loadProxiedSvgImage(el, 'href', pendingHref, null);
+            } else if (tag === 'IMAGE') {
+              const rawHref = origGetAttribute.call(el, 'href') || origGetAttribute.call(el, 'xlink:href');
+              if (rawHref && !isInternalUrl(rawHref) && origGetAttribute.call(el, 'data-proxied-href') !== resolveTarget(rawHref)) {
+                loadProxiedSvgImage(el, origGetAttribute.call(el, 'href') ? 'href' : 'xlink:href', rawHref, null);
+              }
             }
-          }
 
-          if (!origHasAttribute.call(el, 'data-proxy-style-inlined')) {
-            const pendingStyle = origGetAttribute.call(el, 'data-proxied-pending-style');
-            if (pendingStyle) {
-              origRemoveAttribute.call(el, 'data-proxied-pending-style');
-              origSetAttribute.call(el, 'data-proxy-style-inlined', '1');
-              applyInlineStyleTextProxied(el, pendingStyle);
-            } else {
-              const st = origGetAttribute.call(el, 'style');
-              if (st && hasExternalCssUrl(st)) {
+            if (!origHasAttribute.call(el, 'data-proxy-style-inlined')) {
+              const pendingStyle = origGetAttribute.call(el, 'data-proxied-pending-style');
+              if (pendingStyle) {
+                origRemoveAttribute.call(el, 'data-proxied-pending-style');
                 origSetAttribute.call(el, 'data-proxy-style-inlined', '1');
-                applyInlineStyleTextProxied(el, st);
+                applyInlineStyleTextProxied(el, pendingStyle);
+              } else {
+                const st = origGetAttribute.call(el, 'style');
+                if (st && hasExternalCssUrl(st)) {
+                  origSetAttribute.call(el, 'data-proxy-style-inlined', '1');
+                  applyInlineStyleTextProxied(el, st);
+                }
               }
             }
-          }
 
-          if (!origHasAttribute.call(el, 'data-proxy-css-inlined')) {
-            const pendingCss = origGetAttribute.call(el, 'data-proxied-pending-css');
-            if (pendingCss) {
-              origRemoveAttribute.call(el, 'data-proxied-pending-css');
-              origSetAttribute.call(el, 'data-proxy-css-inlined', '1');
-              const tok = (el.__styleCssToken = (el.__styleCssToken || 0) + 1);
-              inlineCssUrlsInShim(pendingCss, TARGET_URL).then((inlined) => {
-                if (el.__styleCssToken !== tok) return;
-                el.textContent = inlined;
-              }).catch(() => {});
-            } else if (tag === 'STYLE') {
-              const css = el.textContent || '';
-              if (hasExternalCssUrl(css)) {
+            if (!origHasAttribute.call(el, 'data-proxy-css-inlined') && !origHasAttribute.call(el, 'data-proxy-css-neutralized')) {
+              const pendingCss = origGetAttribute.call(el, 'data-proxied-pending-css');
+              if (pendingCss) {
+                origRemoveAttribute.call(el, 'data-proxied-pending-css');
                 origSetAttribute.call(el, 'data-proxy-css-inlined', '1');
-                const cssBase = origGetAttribute.call(el, 'data-proxy-css-base') || TARGET_URL;
                 const tok = (el.__styleCssToken = (el.__styleCssToken || 0) + 1);
-                el.textContent = neutralizeExternalCssUrls(css);
-                inlineCssUrlsInShim(css, cssBase).then((inlined) => {
+                inlineCssUrlsInShim(pendingCss, TARGET_URL).then((inlined) => {
                   if (el.__styleCssToken !== tok) return;
                   el.textContent = inlined;
                 }).catch(() => {});
+              } else if (tag === 'STYLE') {
+                const css = el.textContent || '';
+                if (hasExternalCssUrl(css)) {
+                  if (origHasAttribute.call(el, 'data-proxy-style-id')) {
+                    origSetAttribute.call(el, 'data-proxy-css-neutralized', '1');
+                    el.textContent = neutralizeExternalCssUrls(css);
+                  } else {
+                    origSetAttribute.call(el, 'data-proxy-css-inlined', '1');
+                    const cssBase = origGetAttribute.call(el, 'data-proxy-css-base') || TARGET_URL;
+                    const tok = (el.__styleCssToken = (el.__styleCssToken || 0) + 1);
+                    el.textContent = neutralizeExternalCssUrls(css);
+                    inlineCssUrlsInShim(css, cssBase).then((inlined) => {
+                      if (el.__styleCssToken !== tok) return;
+                      el.textContent = inlined;
+                    }).catch(() => {});
+                  }
+                }
               }
             }
-          }
 
-          const pendingSheet = origGetAttribute.call(el, 'data-proxied-pending-stylesheet');
-          if (pendingSheet && tag === 'LINK') {
-            origRemoveAttribute.call(el, 'data-proxied-pending-stylesheet');
-            el.href = pendingSheet;
+            const pendingSheet = origGetAttribute.call(el, 'data-proxied-pending-stylesheet');
+            if (pendingSheet && tag === 'LINK') {
+              origRemoveAttribute.call(el, 'data-proxied-pending-stylesheet');
+              el.href = pendingSheet;
+            }
+          } finally {
+            el.__proxyHydrating = false;
           }
+        };
+
+        if (nodes.length <= 40) {
+          for (let idx = 0; idx < nodes.length; idx++) {
+            hydrateNode(nodes[idx]);
+          }
+          return;
         }
+
+        let idx = 0;
+        const processChunk = () => {
+          const startTs = performance.now();
+          let count = 0;
+          while (idx < nodes.length && count < 40 && (performance.now() - startTs) < 10) {
+            hydrateNode(nodes[idx++]);
+            count++;
+          }
+          if (idx < nodes.length) {
+            setTimeout(processChunk, 0);
+          }
+        };
+        processChunk();
       }
 
       function sanitizeHtmlFragment(htmlStr, isSvgCtx) {
@@ -3475,17 +3672,45 @@ function buildClientShim(targetUrl) {
         };
       }
 
+
       const __proxyDomObserver = new MutationObserver((mutations) => {
+        const st = __proxyDomObserver.__state || (__proxyDomObserver.__state = {
+          childRoots: new Set(),
+          attrNodes: new Set(),
+          scheduled: false
+        });
         for (const m of mutations) {
           if (m.type === 'childList') {
             for (const node of m.addedNodes) {
               if (node && (node.nodeType === 1 || node.nodeType === 11)) {
-                hydrateProxiedTree(node);
+                st.childRoots.add(node);
               }
             }
           } else if (m.type === 'attributes' && m.target && m.target.nodeType === 1) {
-            hydrateProxiedTree(m.target);
+            if (!m.target.__proxyHydrating) {
+              st.attrNodes.add(m.target);
+            }
           }
+        }
+        if (!st.scheduled && (st.childRoots.size > 0 || st.attrNodes.size > 0)) {
+          st.scheduled = true;
+          queueMicrotask(() => {
+            st.scheduled = false;
+            const roots = Array.from(st.childRoots);
+            const attrs = Array.from(st.attrNodes);
+            st.childRoots.clear();
+            st.attrNodes.clear();
+            for (const r of roots) {
+              if (r.nodeType === 11 || r.isConnected) {
+                hydrateProxiedTree(r, false);
+              }
+            }
+            for (const a of attrs) {
+              if (a.isConnected && !roots.includes(a)) {
+                hydrateProxiedTree(a, true);
+              }
+            }
+          });
         }
       });
 
@@ -4612,6 +4837,7 @@ async function processAndRewriteHtml(rawHtml, targetUrl, iframeTarget = null) {
     return !mime || ["text/javascript", "application/javascript", "application/ecmascript", "text/ecmascript", "text/jscript", "module"].includes(mime);
   };
   const safeScriptJson = (val) => JSON.stringify(val).replace(/</g, "\\u003c").replace(/\u2028/g, "\\u2028").replace(/\u2029/g, "\\u2029");
+  const escapeScriptEndTag = (src) => src.replace(/(^|[^\\])<\/script/gi, "$1<\\/script");
 
   const externalScripts = [...doc.querySelectorAll("script[src]")];
   await Promise.allSettled(externalScripts.map(async (script) => {
@@ -4628,7 +4854,7 @@ async function processAndRewriteHtml(rawHtml, targetUrl, iframeTarget = null) {
           script.setAttribute("data-proxy-module-wrapped", "1");
         } else {
           const rewritten = rewriteScriptCode(scriptContent, absSrc);
-          script.textContent = sanitizeCode(rewritten).replace(/<\/script/gi, "<\\/script");
+          script.textContent = escapeScriptEndTag(sanitizeCode(rewritten));
           script.setAttribute("data-proxy-rewritten", "1");
         }
       } else {
@@ -4638,29 +4864,34 @@ async function processAndRewriteHtml(rawHtml, targetUrl, iframeTarget = null) {
     }
   }));
 
-  doc.querySelectorAll("script").forEach(script => {
+  const inlineScripts = [...doc.querySelectorAll("script")];
+  for (let sIdx = 0; sIdx < inlineScripts.length; sIdx++) {
+    const script = inlineScripts[sIdx];
+    if (sIdx > 0 && sIdx % 6 === 0) {
+      await new Promise(r => setTimeout(r, 0));
+    }
     if (script.textContent) {
       if (script.hasAttribute("data-proxy-module-wrapped")) {
         script.removeAttribute("data-proxy-module-wrapped");
-        return;
+        continue;
       }
       if (!isJsScriptType(script.type)) {
-        return;
+        continue;
       }
       if (script.hasAttribute("data-proxy-rewritten")) {
         script.removeAttribute("data-proxy-rewritten");
-        return;
+        continue;
       }
       const rawCode = script.textContent;
       const isModule = (script.type || "").trim().toLowerCase() === "module";
       if (isModule && scanProxyScript(rawCode, targetUrl, true).deps.length > 0) {
         script.textContent = "await window.__proxyRunModule(" + safeScriptJson(rawCode) + "," + safeScriptJson(targetUrl) + ");";
-        return;
+        continue;
       }
       const rewritten = rewriteScriptCode(rawCode, targetUrl);
-      script.textContent = sanitizeCode(rewritten).replace(/<\/script/gi, "<\\/script");
+      script.textContent = escapeScriptEndTag(sanitizeCode(rewritten));
     }
-  });
+  }
 
   const styleTags = [...doc.querySelectorAll("style")];
   await Promise.allSettled(styleTags.map(async (style) => {
@@ -4855,7 +5086,7 @@ async function processAndRewriteHtml(rawHtml, targetUrl, iframeTarget = null) {
 
   await inlineSubresources(doc, targetUrl, iframeTarget);
 
-  return "<!DOCTYPE html>\n" + doc.documentElement.outerHTML;
+  return iframeTarget ? "" : ("<!DOCTYPE html>\n" + doc.documentElement.outerHTML);
 }
 
 // Page navigation
