@@ -879,6 +879,8 @@ function createCodeMirrorIfNeeded() {
     maxHighlightLength: 10000,
     viewportMargin: 10,
     extraKeys: {
+      "Ctrl-F": "findPersistent",
+      "Cmd-F": "findPersistent",
       Tab: (cm) => {
         if (cm.somethingSelected()) {
           cm.indentSelection("add");
@@ -911,6 +913,18 @@ function createCodeMirrorIfNeeded() {
     editorResizeObserver.observe(wrapper);
   }
 }
+
+window.addEventListener("keydown", (e) => {
+  if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "f") {
+    const curTab = typeof tabs !== "undefined" ? tabs.find(t => t.id === activeTabId) : null;
+    if (curTab && curTab.program === "editor" && cmEditor) {
+      if (e.target && e.target.closest && e.target.closest("#divCodeWrapper")) return;
+      e.preventDefault();
+      cmEditor.focus();
+      cmEditor.execCommand("findPersistent");
+    }
+  }
+});
 
 document.getElementById("selectStyle").addEventListener("change", () => {
   setTheme();
