@@ -3617,6 +3617,7 @@ window.addEventListener("resize", () => {
 });
 
 // Loading & boot
+const major = 4;
 let splashStarted = false;
 const loadedMessages = new Set();
 
@@ -3650,6 +3651,39 @@ function runWhenVisible(callback, delay = 0) {
 const splashes = [
   "Downloading virus...", "Sending search history to the FBI...", "Checking for heresy...", "Loading unspecified code...", "Pretending to do something very complicated...", "Drinking my 5th cup of coffee...", "Searching for where I left the data...", "Finding the motivation to continue...", "Overloading nuclear reactor...", "Purging the mutant, the alien, and the heretic...", "Waking up at 6 AM...", "Touching grass...", "For the Emperor!", "Praise the Omnissiah!", "Praise be to Space King!", "My life for Super Earth!", "For Democracy!", "Blood for the Blood God!", "WAAAGH!", "Amaze amaze amaze!", "Grace Rocky save stars!", "Now OSHA-compliant!", "Somehow, the script works!", "Now thermally-insulated with asbestos!", "Now with 100% less viruses!", "Now spontaneously combustible!", "Now with less sodium!", "No added sugars!", "Don't panic!", "9/9 doctors recommend!", "Always bet on red!", "Do 20 push-ups!", "Now gluten-free!", "*Insert text here*", "Technoblade never dies!", "Malware sold seperately", "Furries make for great target practice", "Did I mention that I absolutely despise furries?", "Humanity was born to rule the stars", "I'm watching you", "Enter at your own risk", "Houjen, please fix The TERMINAL", "I'm right behind you", "What is this even about, anyway?"
 ];
+
+async function updateSplashVersion() {
+  const splashLogo = document.querySelector("#splash #splashText");
+  if (!splashLogo) return;
+  try {
+    const res = await fetch("https://api.github.com/repos/HoujenHuang/TERMINAL/commits/main", {
+      headers: { "Accept": "application/vnd.github+json" },
+      signal: AbortSignal.timeout(4000)
+    });
+    if (!res.ok) return;
+    const data = await res.json();
+    const rawDate = data?.commit?.committer?.date || data?.commit?.author?.date;
+    if (!rawDate) return;
+    const commitDate = new Date(rawDate);
+    if (Number.isNaN(commitDate.getTime())) return;
+    const parts = new Intl.DateTimeFormat("en-US", {
+      timeZone: "America/New_York",
+      year: "2-digit",
+      month: "2-digit",
+      day: "2-digit"
+    }).formatToParts(commitDate);
+    const yy = parts.find(p => p.type === "year")?.value;
+    const mm = parts.find(p => p.type === "month")?.value;
+    const dd = parts.find(p => p.type === "day")?.value;
+    if (!yy || !mm || !dd) return;
+
+    splashLogo.innerHTML = splashLogo.innerHTML.replace(/\bv\b/, `v${major}.${yy}${mm}.${dd}`);
+    load(`[ OK ] Fetched latest version: v${major}.${yy}${mm}.${dd}`)
+  } catch (_) {
+    splashLogo.innerHTML = splashLogo.innerHTML.replace(/\bv\b/, `v${major}.0000.00`);
+    load("[ FAIL ] Unable to fetch latest version")
+  }
+}
 
 async function bootSystem() {
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -3716,13 +3750,14 @@ async function bootSystem() {
   })();
 
   const serviceHealthPromise = checkPublicServicesHealth();
+  const versionPromise = updateSplashVersion();
 
   await Promise.race([
-    Promise.allSettled([ipPromise, speedPromise, serviceHealthPromise]),
+    Promise.allSettled([ipPromise, speedPromise, serviceHealthPromise, versionPromise]),
     new Promise(resolve => setTimeout(resolve, 5000))
   ]);
 
-  runWhenVisible(startSplash, 600);
+  runWhenVisible(startSplash, 500);
 }
 
 function startSplash() {
