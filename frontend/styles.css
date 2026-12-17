@@ -1150,6 +1150,26 @@ textarea {
   background: rgba(255, 255, 255, 0.04);
 }
 
+#divCodeWrapper .CodeMirror-dialog {
+  background: inherit;
+  color: var(--theme);
+  border-bottom: 1px solid var(--theme);
+  font-family: inherit;
+  font-size: inherit;
+  padding: 4px 8px;
+}
+
+#divCodeWrapper .CodeMirror-dialog input {
+  font-family: inherit;
+  font-size: inherit;
+  color: var(--theme);
+}
+
+#divCodeWrapper .cm-searching {
+  background: color-mix(in srgb, var(--theme) 30%, transparent);
+  outline: 1px solid var(--theme);
+}
+
 #editorOutputWrapper {
   display: flex;
   flex-direction: column;
